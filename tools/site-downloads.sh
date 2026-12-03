@@ -15,13 +15,13 @@
 #   Hlas-linux-x64-vulkan.tar.gz                   Experimental Linux GPU build (optional)
 #   Hlas-linux-SHA256SUMS.txt                      Linux checksums (optional)
 #   latest.json                                    version the Windows app compares with
+# Linux assets over the Workers static asset limit stay on the GitHub release.
 set -euo pipefail
 
 ROOT="${0:A:h:h}"
 cd "$ROOT"
 VERSION="$(awk '/CFBundleShortVersionString:/ {print $2}' project.yml)"
 OUT=web/download
-mkdir -p "$OUT"
 
 DMG="dist/Hlas-$VERSION-arm64.dmg"
 for f in "$DMG" dist/appcast.xml; do
@@ -29,26 +29,58 @@ for f in "$DMG" dist/appcast.xml; do
 done
 grep -q "<sparkle:shortVersionString>$VERSION<" dist/appcast.xml || { print -u2 'dist/appcast.xml is for another version.'; exit 1; }
 grep -q 'url="https://hlas.dev/download/' dist/appcast.xml || { print -u2 'dist/appcast.xml points outside hlas.dev. Rebuild it with tools/appcast.py.'; exit 1; }
-cp "$DMG" "$OUT/"
-cp "$DMG" "$OUT/Hlas-mac-arm64.dmg"
-cp dist/appcast.xml "$OUT/appcast.xml"
+# Resolve release membership once. Linux files are optional: if the release
+# cannot be listed, keep the Mac and Windows steps going and leave the Linux
+# downloads as they are (an API or auth failure is not a missing asset).
+LINUX_SKIP=0
+RELEASE_ASSETS="$(gh release view "v$VERSION" --json assets --jq '.assets[].name')" || {
+  print -u2 "Warning: could not list assets on release v$VERSION; Linux downloads are left unchanged."
+  LINUX_SKIP=1
+  RELEASE_ASSETS=""
+}
+DOWNLOAD_TMP="$(mktemp -d)"
+trap 'rm -rf "$DOWNLOAD_TMP"' EXIT
 
 WIN="${1:-}"
 if [[ -z "$WIN" ]]; then
-  WIN="$(mktemp -d)/Hlas-windows-x64-setup.exe"
+  WIN="$DOWNLOAD_TMP/Hlas-windows-x64-setup.exe"
   gh release download "v$VERSION" -p Hlas-windows-x64-setup.exe -O "$WIN" \
-    || { print -u2 "No Windows installer on the v$VERSION release yet. Pass a local file instead."; exit 1; }
+    || { print -u2 "Could not download the Windows installer from v$VERSION. Pass a local file instead."; exit 1; }
 fi
+[[ -f "$WIN" ]] || { print -u2 "Missing Windows installer: $WIN"; exit 1; }
+
+LINUX_FILES=(Hlas-linux-x64.deb Hlas-linux-x64.AppImage Hlas-linux-x64-vulkan.tar.gz Hlas-linux-SHA256SUMS.txt)
+# Stage every available asset before touching published downloads. A failed
+# transfer is not evidence that an optional asset is absent from the release.
+for f in "${LINUX_FILES[@]}"; do
+  (( LINUX_SKIP )) && break
+  if printf '%s\n' "$RELEASE_ASSETS" | grep -Fxq -- "$f"; then
+    gh release download "v$VERSION" -p "$f" -O "$DOWNLOAD_TMP/$f" || {
+      print -u2 "Warning: could not download $f from v$VERSION; Linux downloads are left unchanged."
+      LINUX_SKIP=1
+    }
+  fi
+done
+
+mkdir -p "$OUT"
+cp "$DMG" "$OUT/"
+cp "$DMG" "$OUT/Hlas-mac-arm64.dmg"
+cp dist/appcast.xml "$OUT/appcast.xml"
 cp "$WIN" "$OUT/Hlas-windows-x64-setup.exe"
 
-LINUX_TMP="$(mktemp -d)"
-trap 'rm -rf "$LINUX_TMP"' EXIT
-LINUX_FILES=(Hlas-linux-x64.deb Hlas-linux-x64.AppImage Hlas-linux-x64-vulkan.tar.gz Hlas-linux-SHA256SUMS.txt)
+MAX_ASSET_BYTES=$((25 * 1024 * 1024))
 for f in "${LINUX_FILES[@]}"; do
-  if gh release download "v$VERSION" -p "$f" -O "$LINUX_TMP/$f"; then
-    cp "$LINUX_TMP/$f" "$OUT/$f"
+  (( LINUX_SKIP )) && break
+  if [[ -f "$DOWNLOAD_TMP/$f" ]]; then
+    size="$(wc -c < "$DOWNLOAD_TMP/$f")"
+    if (( size > MAX_ASSET_BYTES )); then
+      print -u2 "Warning: $f ($size bytes) exceeds the 25 MiB static asset limit; keeping it on GitHub only."
+      rm -f "$OUT/$f"
+    else
+      cp "$DOWNLOAD_TMP/$f" "$OUT/$f"
+    fi
   else
-    print -u2 "Warning: $f is unavailable on release v$VERSION; continuing without it."
+    print -u2 "Warning: $f is absent from release v$VERSION; continuing without it."
     # Do not publish a previous release's file under the stable Linux name.
     rm -f "$OUT/$f"
   fi

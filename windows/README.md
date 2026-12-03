@@ -117,7 +117,7 @@ Build from `windows/` with `libasound2-dev libclang-dev cmake` installed:
 `cargo build --release --locked`. Package an existing binary without downloads:
 `bash packaging/linux/build.sh target/release/hlas dist`. AppImage packaging
 requires `APPIMAGETOOL` and `APPIMAGE_RUNTIME` pointing to the pinned files
-downloaded and verified by CI. The optional GPU tarball includes
+downloaded by CI and verified by `build.sh`. The optional GPU tarball includes
 [Vulkan instructions](packaging/linux/VULKAN.md); its CI job is experimental.
 
 ## License

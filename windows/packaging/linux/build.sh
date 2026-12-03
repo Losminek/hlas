@@ -18,43 +18,51 @@ maintainer=${maintainer:-Eden Makers}
 # Publisher contact from README.md; Cargo's Windows author has no email.
 [[ "$maintainer" == *'<'* ]] || maintainer="$maintainer <tech@edenmakers.ai>"
 
-# Inspect ELF metadata without running the supplied binary. Fail on new libraries
-# so a changed linker configuration cannot silently produce incomplete Depends.
+# Inspect ELF metadata without running the supplied binary.
 elf=$(objdump -p "$binary")
 [[ "$elf" == *'file format elf64-x86-64'* ]] || { echo "Expected an x86-64 ELF binary" >&2; exit 1; }
-glibc=$(awk '/GLIBC_[0-9]/ {sub(/.*GLIBC_/, ""); print $1}' <<< "$elf" | sort -Vu | tail -n 1)
-declare -A seen=()
-dependencies=()
-while read -r library; do
-    case "$library" in
-        libc.so.6|libm.so.6|libdl.so.2|libpthread.so.0|librt.so.1|libresolv.so.2|ld-linux-x86-64.so.2)
-            dependency="libc6${glibc:+ (>= $glibc)}" ;;
-        libasound.so.2) dependency='libasound2t64 | libasound2' ;;
-        libgcc_s.so.1) dependency=libgcc-s1 ;;
-        libstdc++.so.6) dependency=libstdc++6 ;;
-        libgomp.so.1) dependency=libgomp1 ;;
-        *) echo "Unmapped NEEDED library: $library" >&2; exit 1 ;;
-    esac
-    if [[ -z ${seen[$dependency]:-} ]]; then
-        dependencies+=("$dependency")
-        seen[$dependency]=1
-    fi
-done < <(awk '$1 == "NEEDED" {print $2}' <<< "$elf")
-[[ ${#dependencies[@]} -gt 0 ]] || { echo "No NEEDED libraries found" >&2; exit 1; }
-depends=$(printf '%s, ' "${dependencies[@]}")
-depends=${depends%, }
 
 mkdir -p -- "$2"
 out=$(realpath -- "$2")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-deb="$work/deb"
+deb="$work/debian/hlas"
 install -d -m 0755 "$deb/DEBIAN" "$deb/usr/bin" "$deb/usr/share/applications" \
     "$deb/usr/share/icons/hicolor/scalable/apps" "$deb/usr/share/doc/hlas"
 install -m 0755 "$binary" "$deb/usr/bin/hlas"
 install -m 0644 "$root/windows/packaging/linux/hlas.desktop" "$deb/usr/share/applications/hlas.desktop"
 install -m 0644 "$root/brand/logo/hlas-icon-app.svg" "$deb/usr/share/icons/hicolor/scalable/apps/hlas.svg"
 install -m 0644 "$root/windows/packaging/linux/copyright" "$deb/usr/share/doc/hlas/copyright"
+if command -v dpkg-shlibdeps >/dev/null 2>&1; then
+    # dpkg-shlibdeps requires source control metadata, even for an existing ELF.
+    printf 'Source: hlas\n\nPackage: hlas\nArchitecture: amd64\n' > "$work/debian/control"
+    depends=$(cd "$work" && dpkg-shlibdeps -O -e"$deb/usr/bin/hlas")
+    [[ "$depends" == shlibs:Depends=?* ]] || { echo "No shlibs:Depends found" >&2; exit 1; }
+    depends=${depends#shlibs:Depends=}
+else
+    # Fail on unmapped libraries rather than silently omitting dependencies.
+    glibc=$(awk '/GLIBC_[0-9]/ {sub(/.*GLIBC_/, ""); print $1}' <<< "$elf" | sort -Vu | tail -n 1)
+    declare -A seen=()
+    dependencies=()
+    while read -r library; do
+        case "$library" in
+            libc.so.6|libm.so.6|libdl.so.2|libpthread.so.0|librt.so.1|libresolv.so.2|ld-linux-x86-64.so.2)
+                dependency="libc6${glibc:+ (>= $glibc)}" ;;
+            libasound.so.2) dependency='libasound2t64 | libasound2' ;;
+            libgcc_s.so.1) dependency=libgcc-s1 ;;
+            libstdc++.so.6) dependency=libstdc++6 ;;
+            libgomp.so.1) dependency=libgomp1 ;;
+            *) echo "Unmapped NEEDED library: $library" >&2; exit 1 ;;
+        esac
+        if [[ -z ${seen[$dependency]:-} ]]; then
+            dependencies+=("$dependency")
+            seen[$dependency]=1
+        fi
+    done < <(awk '$1 == "NEEDED" {print $2}' <<< "$elf")
+    [[ ${#dependencies[@]} -gt 0 ]] || { echo "No NEEDED libraries found" >&2; exit 1; }
+    depends=$(printf '%s, ' "${dependencies[@]}")
+    depends=${depends%, }
+fi
 cat <<EOF | gzip -n -9 > "$deb/usr/share/doc/hlas/changelog.gz"
 hlas ($version) unstable; urgency=medium
 
@@ -70,7 +78,7 @@ Architecture: amd64
 Maintainer: $maintainer
 Installed-Size: $installed_size
 Depends: $depends
-Recommends: gnome-shell-extension-appindicator
+Suggests: gnome-shell-extension-appindicator | gnome-shell-extension-ubuntu-appindicators
 Section: utils
 Priority: optional
 Homepage: https://hlas.dev
