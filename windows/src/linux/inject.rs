@@ -1,5 +1,6 @@
-//! Paste through RemoteDesktop on Wayland or XTest on X11. Wayland cannot
-//! identify the target window; terminals needing Ctrl+Shift+V are unsupported.
+//! Paste through RemoteDesktop on Wayland or XTest on X11. On X11 the paste
+//! only goes to the window focused when recording started; Wayland cannot
+//! identify the target window. Terminals needing Ctrl+Shift+V are unsupported.
 
 mod portal;
 mod token;
@@ -21,7 +22,8 @@ pub struct Target {
 #[derive(Debug, Clone)]
 enum Backend {
     Wayland(Arc<portal::Preparation>),
-    X11,
+    /// The window focused when recording started, when X11 can tell it.
+    X11(Option<u32>),
     Unsupported,
 }
 
@@ -52,7 +54,7 @@ impl Target {
             std::env::var("DISPLAY").ok().as_deref(),
         ) {
             SessionType::Wayland => Backend::Wayland(Arc::new(portal::Preparation::start())),
-            SessionType::X11 => Backend::X11,
+            SessionType::X11 => Backend::X11(x11::active_window()),
             SessionType::Unsupported => Backend::Unsupported,
         };
         Some(Self { backend })
@@ -67,6 +69,7 @@ pub enum Blocked {
     Unsupported,
     TimedOut,
     X11Unavailable,
+    WindowChanged,
 }
 
 impl Blocked {
@@ -78,6 +81,7 @@ impl Blocked {
             Self::Unsupported => "This desktop session does not support automatic pasting. Your text is ready to copy.",
             Self::TimedOut => "Automatic pasting timed out. Your text is ready to copy.",
             Self::X11Unavailable => "X11 keyboard injection is unavailable. Your text is ready to copy.",
+            Self::WindowChanged => "You switched windows. Your text is ready to copy.",
         }
     }
 }
@@ -93,7 +97,7 @@ pub fn insert(text: &str, target: Option<&Target>) -> Result<(), Blocked> {
     let result = (|| {
         let ready = match backend {
             Some(Backend::Wayland(p)) => p.wait(deadline - clipboard::TIMEOUT),
-            Some(Backend::X11) => Ok(()),
+            Some(Backend::X11(_)) => Ok(()),
             _ => Err(Blocked::Unsupported),
         };
         let snapshot = clipboard::replace(text, deadline.min(Instant::now() + clipboard::TIMEOUT))
@@ -103,7 +107,15 @@ pub fn insert(text: &str, target: Option<&Target>) -> Result<(), Blocked> {
         let paste_deadline = deadline.min(Instant::now() + NORMAL_TIMEOUT);
         match backend {
             Some(Backend::Wayland(p)) => p.paste(paste_deadline)?,
-            Some(Backend::X11) => x11::paste(paste_deadline)?,
+            Some(Backend::X11(started_in)) => {
+                // Like the Windows target check: never paste into a window the
+                // user switched to while Hlas was transcribing. Wayland gives
+                // apps no way to tell, so this guard is X11 only.
+                if !same_window(*started_in, x11::active_window()) {
+                    return Err(Blocked::WindowChanged);
+                }
+                x11::paste(paste_deadline)?
+            }
             _ => return Err(Blocked::Unsupported),
         }
         if paste_deadline.saturating_duration_since(Instant::now()) < RESTORE_DELAY {
@@ -124,6 +136,15 @@ pub fn insert(text: &str, target: Option<&Target>) -> Result<(), Blocked> {
 
 pub fn shift_held() -> bool {
     false
+}
+
+/// A window recorded at the start must still have the focus. If none could be
+/// recorded there is nothing to compare, as on X11 without a window manager.
+fn same_window(started_in: Option<u32>, now: Option<u32>) -> bool {
+    match started_in {
+        Some(window) => now == Some(window),
+        None => true,
+    }
 }
 
 fn key_sequence(ctrl: u8, v: u8) -> [(u8, bool); 4] {
@@ -165,6 +186,14 @@ mod tests {
             session_type(None, Some(""), Some("")),
             SessionType::Unsupported
         );
+    }
+
+    #[test]
+    fn x11_paste_needs_the_window_recording_started_in() {
+        assert!(same_window(Some(7), Some(7)));
+        assert!(!same_window(Some(7), Some(8)));
+        assert!(!same_window(Some(7), None));
+        assert!(same_window(None, Some(8)));
     }
 
     #[test]

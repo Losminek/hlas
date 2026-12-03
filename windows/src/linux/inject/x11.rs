@@ -48,6 +48,43 @@ pub(super) fn paste(deadline: Instant) -> Result<(), Blocked> {
     rx.recv_deadline(deadline).map_err(|_| Blocked::TimedOut)?
 }
 
+/// The window that has the user's focus: `_NET_ACTIVE_WINDOW` from the window
+/// manager, else the X input focus. `None` when it cannot be told.
+pub(super) fn active_window() -> Option<u32> {
+    let (connection, screen) = x11rb::connect(None).ok()?;
+    let root = connection.setup().roots[screen].root;
+    let atom = xproto::intern_atom(&connection, true, b"_NET_ACTIVE_WINDOW")
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+    if atom != x11rb::NONE {
+        let active = xproto::get_property(
+            &connection,
+            false,
+            root,
+            atom,
+            xproto::AtomEnum::WINDOW,
+            0,
+            1,
+        )
+        .ok()?
+        .reply()
+        .ok()
+        .and_then(|r| r.value32().and_then(|mut v| v.next()));
+        if let Some(window) = active.filter(|w| *w != x11rb::NONE) {
+            return Some(window);
+        }
+    }
+    let focus = xproto::get_input_focus(&connection)
+        .ok()?
+        .reply()
+        .ok()?
+        .focus;
+    // 0 is None and 1 is PointerRoot: neither names a window.
+    (focus > 1).then_some(focus)
+}
+
 fn send(deadline: Instant) -> anyhow::Result<()> {
     let (connection, screen) = x11rb::connect(None)?;
     xtest::get_version(&connection, 2, 2)?.reply()?;
