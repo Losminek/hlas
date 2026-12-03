@@ -16,6 +16,4 @@ pub fn message(text: &str, _confirm: bool) -> bool {
     false
 }
 
-pub fn open(_url: &str) {
-    log::warn!("opening desktop links is not implemented on Linux yet");
-}
+pub use super::shell::open;

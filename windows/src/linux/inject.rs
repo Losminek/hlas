@@ -1,4 +1,5 @@
-//! Headless builds never capture a target or synthesize input.
+//! Paste into the focused window (block 2B): RemoteDesktop portal on Wayland,
+//! XTest on X11, otherwise the result is shown for copying.
 
 #[derive(Debug, Clone, Copy)]
 pub struct Target;

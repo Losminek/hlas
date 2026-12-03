@@ -1,4 +1,4 @@
-//! No windows in headless mode. The CLI writes transcripts directly.
+//! Results that could not be pasted (block 2C): clipboard + notification.
 
 pub enum Command {
     ShowResult {

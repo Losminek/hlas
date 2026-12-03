@@ -1,4 +1,5 @@
-//! No global hotkeys in headless mode.
+//! No global key hook on Linux: GNOME on Wayland gives apps no key-up.
+//! Dictation is toggled by a desktop shortcut running `hlas --toggle`.
 
 use crossbeam_channel::Sender;
 

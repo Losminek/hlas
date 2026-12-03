@@ -26,6 +26,13 @@ use std::time::{Duration, Instant};
 
 pub enum Event {
     Hotkey(HotkeyEvent),
+    /// Start or stop dictation from a desktop shortcut or the tray, where no
+    /// key-up exists (`hlas --toggle` on Linux).
+    #[cfg_attr(windows, allow(dead_code))]
+    Toggle,
+    /// Cancel recording or processing (`hlas --cancel` on Linux).
+    #[cfg_attr(windows, allow(dead_code))]
+    Cancel,
     ImportFile(PathBuf),
     /// Reformat an earlier result with Smart text (History, tray).
     MakeSmart {
@@ -175,6 +182,16 @@ impl Coordinator {
                 }
             }
             Event::Hotkey(HotkeyEvent::Escape) => {
+                if self.phase != Phase::Idle {
+                    self.cancel(true);
+                }
+            }
+            Event::Toggle => match self.phase {
+                Phase::Idle => self.start(),
+                Phase::Recording => self.stop(),
+                Phase::Processing => {}
+            },
+            Event::Cancel => {
                 if self.phase != Phase::Idle {
                     self.cancel(true);
                 }
