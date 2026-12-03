@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Hlas
+GenericName=Dictation
+Comment=Dictate text from a keyboard shortcut
+Exec=hlas %u
+Icon=hlas
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=dictation;speech;voice;transcribe;
+MimeType=x-scheme-handler/hlas;
+StartupNotify=false
