@@ -1,7 +1,7 @@
 #!/bin/zsh
-# Publishes one GitHub release for both apps from the files tools/release.sh
+# Publishes one GitHub release for all platforms from the files tools/release.sh
 # left in dist/. Publishing triggers .github/workflows/windows.yml, which
-# builds Hlas for Windows from the same tag and attaches its installer.
+# builds Hlas for Windows and Linux from the same tag and attaches the packages.
 set -euo pipefail
 
 ROOT="${0:A:h:h}"
@@ -26,7 +26,8 @@ trap 'rm -f "$NOTES"' EXIT
   print "## Download\n"
   print "| | |\n|---|---|"
   print "| **macOS** (Apple Silicon, macOS 15+) | [Hlas-mac-arm64.dmg](https://hlas.dev/download/Hlas-mac-arm64.dmg) |"
-  print "| **Windows** (x64, 10 and 11) | [Hlas-windows-x64-setup.exe](https://hlas.dev/download/Hlas-windows-x64-setup.exe) (on hlas.dev a few minutes after publishing) |\n"
+  print "| **Windows** (x64, 10 and 11) | [Hlas-windows-x64-setup.exe](https://hlas.dev/download/Hlas-windows-x64-setup.exe) (on hlas.dev a few minutes after publishing) |"
+  print "| **Linux** (x64, Ubuntu 22.04+ and Debian 12+) | [.deb](https://hlas.dev/download/Hlas-linux-x64.deb) or [AppImage](https://hlas.dev/download/Hlas-linux-x64.AppImage). GNOME needs the AppIndicator extension for the tray. Packages follow from CI. |\n"
   print "## macOS\n"
   section CHANGELOG.md "$VERSION"
   WIN="$(section windows/CHANGELOG.md "$VERSION")"
@@ -35,5 +36,5 @@ trap 'rm -f "$NOTES"' EXIT
 
 gh release create "v$VERSION" --target "$(git rev-parse HEAD)" --title "Hlas $VERSION" --notes-file "$NOTES" \
   "$DMG" "$DMG.sha256" dist/Hlas-mac-arm64.dmg dist/appcast.xml
-print "Published v$VERSION. Windows files follow from GitHub Actions."
-print "Once the Windows installer is attached, run tools/site-downloads.sh to put both installers and the update feeds on hlas.dev."
+print "Published v$VERSION. Windows and Linux files follow from GitHub Actions."
+print "Once the packages are attached, run tools/site-downloads.sh to put the installers and update feeds on hlas.dev."

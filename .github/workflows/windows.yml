@@ -1,21 +1,21 @@
-name: Windows build
+name: Windows and Linux build
 
 on:
   push:
     branches: [main, master]
-    paths: ["windows/**", "Sources/**", ".github/workflows/windows.yml"]
+    paths: ["windows/**", "Sources/**", "brand/logo/**", ".github/workflows/windows.yml"]
   pull_request:
-    paths: ["windows/**", "Sources/**", ".github/workflows/windows.yml"]
-  # One GitHub Release carries both apps. The macOS DMG is built, signed and
+    paths: ["windows/**", "Sources/**", "brand/logo/**", ".github/workflows/windows.yml"]
+  # One GitHub Release carries all platforms. The macOS DMG is built, signed and
   # notarized locally (tools/release.sh) and the release is published from
-  # there; publishing triggers this workflow, which attaches the Windows files.
+  # there; publishing triggers this workflow, which attaches Windows and Linux files.
   release:
     types: [published]
-  # Re-attach the Windows files to an existing release (e.g. after a CI fix).
+  # Re-attach the Windows and Linux files to an existing release (e.g. after a CI fix).
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Existing release tag to attach the Windows files to, e.g. v0.5.0"
+        description: "Existing release tag to attach Windows and Linux files to, e.g. v0.5.0"
         required: false
 
 defaults:
@@ -61,6 +61,121 @@ jobs:
           path: windows/hlas-linux-x64.tar.gz
           if-no-files-found: error
           retention-days: 7
+
+  linux-vulkan:
+    name: Experimental Linux GPU build (Vulkan)
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.release_tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows
+          key: linux-22.04-vulkan
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libclang-dev cmake libvulkan-dev
+      # Jammy has libvulkan-dev but no glslc package. Use the SDK's compiler
+      # and headers; this SDK's Linux binaries support glibc 2.31 and newer.
+      - name: Install Vulkan SDK (glslc)
+        uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          vulkan_version: 1.4.328.1
+          cache: true
+      - name: Build with Vulkan
+        run: |
+          glslc --version
+          cargo build --release --locked --features vulkan
+      - name: Pack Vulkan build and instructions
+        run: |
+          mkdir -p dist/vulkan
+          install -m 0755 target/release/hlas dist/vulkan/hlas
+          install -m 0644 packaging/linux/VULKAN.md dist/vulkan/README.md
+          install -m 0644 packaging/linux/copyright dist/vulkan/copyright
+          tar -czf dist/vulkan.tar.gz -C dist/vulkan .
+          mv dist/vulkan.tar.gz dist/Hlas-linux-x64-vulkan.tar.gz
+      - name: Upload Linux Vulkan build
+        id: upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hlas-linux-vulkan
+          path: windows/dist/Hlas-linux-x64-vulkan.tar.gz
+          if-no-files-found: warn
+
+  linux-release:
+    name: Linux Debian package and AppImage
+    runs-on: ubuntu-22.04
+    needs: linux-vulkan
+    # A failed experimental GPU build must not prevent CPU packages.
+    if: ${{ !cancelled() }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.release_tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows
+          key: linux-22.04-release
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libclang-dev cmake
+      - name: Build Linux desktop (release)
+        run: cargo build --release --locked
+      - name: Download pinned AppImage tools (CI only)
+        run: |
+          mkdir -p "$RUNNER_TEMP/hlas-appimage"
+          cd "$RUNNER_TEMP/hlas-appimage"
+          curl --fail --location --retry 3 --connect-timeout 20 --max-time 180 \
+            -o appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          curl --fail --location --retry 3 --connect-timeout 20 --max-time 180 \
+            -o runtime-x86_64 https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          # Upstream asset digests: releases/expanded_assets/1.9.1 and /20251108.
+          echo 'ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool' | sha256sum --check --strict
+          echo '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime-x86_64' | sha256sum --check --strict
+          chmod 0755 appimagetool
+          echo "APPIMAGETOOL=$PWD/appimagetool" >> "$GITHUB_ENV"
+          echo "APPIMAGE_RUNTIME=$PWD/runtime-x86_64" >> "$GITHUB_ENV"
+      - name: Build Debian package and AppImage
+        run: bash packaging/linux/build.sh target/release/hlas dist
+      - name: Collect optional Vulkan build
+        if: needs.linux-vulkan.outputs.artifact_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: hlas-linux-vulkan
+          path: windows/dist
+      - name: Checksums for all available Linux packages
+        run: |
+          cd dist
+          files=(Hlas-linux-x64.deb Hlas-linux-x64.AppImage)
+          if [[ -f Hlas-linux-x64-vulkan.tar.gz ]]; then
+            files+=(Hlas-linux-x64-vulkan.tar.gz)
+          else
+            echo '::warning::Experimental Vulkan package is unavailable.'
+          fi
+          sha256sum "${files[@]}" > Hlas-linux-SHA256SUMS.txt
+          sha256sum --check Hlas-linux-SHA256SUMS.txt
+      - name: Upload Linux packages
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hlas-linux-packages
+          path: windows/dist/Hlas-linux-*
+          if-no-files-found: warn
+      - name: Attach Linux packages to the release
+        if: github.event_name == 'release' || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+        run: gh release upload "$RELEASE_TAG" dist/Hlas-linux-* --clobber
 
   windows:
     name: Build, test and package
