@@ -83,13 +83,16 @@ pub(super) enum Notice {
     },
 }
 
-pub(super) fn tray_status(pill: &Pill) -> TrayStatus {
+/// The tray wording a dictation pill carries. Messages, Hidden and Cancelled
+/// say nothing about the dictation: whether it still runs is the
+/// coordinator's phase (`tray::status_for`).
+pub(super) fn activity(pill: &Pill) -> Option<TrayStatus> {
     match pill {
-        Pill::Recording { smart } => TrayStatus::Recording { smart: *smart },
-        Pill::Transcribing => TrayStatus::Busy("Transcribing".into()),
-        Pill::Formatting => TrayStatus::Busy("Making smart text".into()),
-        Pill::Downloading(p) => TrayStatus::Busy(format!("Downloading model {p}%")),
-        Pill::Hidden | Pill::Cancelled | Pill::Message { .. } => TrayStatus::Idle,
+        Pill::Recording { smart } => Some(TrayStatus::Recording { smart: *smart }),
+        Pill::Transcribing => Some(TrayStatus::Busy("Transcribing".into())),
+        Pill::Formatting => Some(TrayStatus::Busy("Making smart text".into())),
+        Pill::Downloading(p) => Some(TrayStatus::Busy(format!("Downloading model {p}%"))),
+        Pill::Hidden | Pill::Cancelled | Pill::Message { .. } => None,
     }
 }
 
@@ -171,7 +174,11 @@ impl Overlay {
         }
         let same_step = download_step(&pill).is_some()
             && self.current.as_ref().and_then(download_step) == download_step(&pill);
-        tray::set_status(tray_status(&pill));
+        if let Some(activity) = activity(&pill) {
+            tray::set_activity(activity);
+        }
+        // The coordinator sets its phase before it sends the pill.
+        tray::refresh();
         let notice = notice(&pill);
         self.current = Some(pill);
         match notice {
@@ -227,26 +234,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pill_maps_to_tray_status() {
-        assert_eq!(tray_status(&Pill::Hidden), TrayStatus::Idle);
+    fn dictation_pills_carry_tray_wording() {
         assert_eq!(
-            tray_status(&Pill::Recording { smart: true }),
-            TrayStatus::Recording { smart: true }
+            activity(&Pill::Recording { smart: true }),
+            Some(TrayStatus::Recording { smart: true })
         );
         assert_eq!(
-            tray_status(&Pill::Transcribing),
-            TrayStatus::Busy("Transcribing".into())
+            activity(&Pill::Transcribing),
+            Some(TrayStatus::Busy("Transcribing".into()))
         );
         assert_eq!(
-            tray_status(&Pill::Downloading(42)),
-            TrayStatus::Busy("Downloading model 42%".into())
+            activity(&Pill::Downloading(42)),
+            Some(TrayStatus::Busy("Downloading model 42%".into()))
         );
-        assert_eq!(tray_status(&Pill::Cancelled), TrayStatus::Idle);
+    }
+
+    #[test]
+    fn side_pills_leave_the_dictation_state_alone() {
+        assert_eq!(activity(&Pill::Hidden), None);
+        assert_eq!(activity(&Pill::Cancelled), None);
         let msg = Pill::Message {
             text: "x".into(),
             error: true,
         };
-        assert_eq!(tray_status(&msg), TrayStatus::Idle);
+        assert_eq!(activity(&msg), None);
     }
 
     #[test]

@@ -15,7 +15,7 @@
 
 use super::overlay::{self, Pill};
 use super::{autostart, shell};
-use crate::app::coordinator::{self, Event};
+use crate::app::coordinator::{self, Event, Phase};
 use crate::app::{engine, state};
 use crate::core::config::{Config, Engine, OutputMode};
 use crate::core::errors::{user_message, LocalError};
@@ -33,7 +33,8 @@ const IDLE: &[u8] = include_bytes!("../../assets/tray-idle.rgba");
 const RECORDING: &[u8] = include_bytes!("../../assets/tray-recording.rgba");
 const ICON_SIZE: i32 = 32;
 
-/// What the icon and tooltip show, set by `overlay`.
+/// What the icon and tooltip show. Derived from the coordinator's phase, with
+/// the wording from the last dictation pill (see `status_for`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum TrayStatus {
     Idle,
@@ -68,18 +69,54 @@ enum Action {
     Quit,
 }
 
-static STATUS: Lazy<Mutex<TrayStatus>> = Lazy::new(|| Mutex::new(TrayStatus::Idle));
+/// The last dictation pill as the overlay saw it; side messages leave it alone.
+static ACTIVITY: Lazy<Mutex<TrayStatus>> = Lazy::new(|| Mutex::new(TrayStatus::Idle));
+/// What the tray shows now, so `refresh` only talks to D-Bus on a change.
+static SHOWN: Lazy<Mutex<TrayStatus>> = Lazy::new(|| Mutex::new(TrayStatus::Idle));
 static HANDLE: OnceCell<Handle<HlasTray>> = OnceCell::new();
 static ACTIONS: OnceCell<Sender<Action>> = OnceCell::new();
 static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 static DOWNLOAD_CANCEL: AtomicBool = AtomicBool::new(false);
 static WARNED_OFFLINE: AtomicBool = AtomicBool::new(false);
 
-/// Called from the overlay thread. Before the tray runs it only stores the
-/// status, which the tray picks up when it starts.
-pub(super) fn set_status(status: TrayStatus) {
-    *STATUS.lock().unwrap() = status.clone();
-    if let Some(handle) = HANDLE.get() {
+/// Called from the overlay thread with the wording of a dictation pill
+/// (Recording, Transcribing, Formatting, Downloading).
+pub(super) fn set_activity(activity: TrayStatus) {
+    *ACTIVITY.lock().unwrap() = activity;
+}
+
+/// The dictation state comes from the coordinator, not from the last pill: a
+/// message or a download notice during a recording must not turn the tray
+/// back to "Start dictation".
+pub(super) fn status_for(phase: Phase, activity: &TrayStatus) -> TrayStatus {
+    match (phase, activity) {
+        (Phase::Idle, _) => TrayStatus::Idle,
+        (Phase::Recording, TrayStatus::Recording { smart }) => {
+            TrayStatus::Recording { smart: *smart }
+        }
+        (Phase::Recording, _) => TrayStatus::Recording { smart: false },
+        (Phase::Processing, TrayStatus::Busy(text)) => TrayStatus::Busy(text.clone()),
+        (Phase::Processing, _) => TrayStatus::Busy("Transcribing".into()),
+    }
+}
+
+fn current_status() -> TrayStatus {
+    status_for(coordinator::phase(), &ACTIVITY.lock().unwrap())
+}
+
+/// Pushes the current status to the tray if it changed. Called by the overlay
+/// after every pill and by the tray loop as a safety net. Before the tray runs
+/// it does nothing; `run` starts from `current_status`.
+pub(super) fn refresh() {
+    let Some(handle) = HANDLE.get() else {
+        return;
+    };
+    // Held across the update, so two threads cannot push out of order. The
+    // ksni thread never takes this lock.
+    let mut shown = SHOWN.lock().unwrap();
+    let status = current_status();
+    if *shown != status {
+        *shown = status.clone();
         handle.update(|tray| tray.status = status);
     }
 }
@@ -216,8 +253,15 @@ impl ksni::Tray for HlasTray {
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
+        let model = engine::model::status();
+        // A download from the menu runs outside any dictation.
+        let label = if self.status == TrayStatus::Idle && model.active {
+            format!("Downloading model {}%", model.percent)
+        } else {
+            self.status.label()
+        };
         ksni::ToolTip {
-            title: format!("Hlas - {}", self.status.label()),
+            title: format!("Hlas - {label}"),
             description: "Run hlas --toggle from a keyboard shortcut".into(),
             ..Default::default()
         }
@@ -327,27 +371,34 @@ pub fn run() -> Result<()> {
     let (tx, rx) = crossbeam_channel::unbounded::<Action>();
     let _ = ACTIONS.set(tx.clone());
     let tray = HlasTray {
-        status: STATUS.lock().unwrap().clone(),
+        status: TrayStatus::Idle,
         actions: tx,
     };
     // Wait for a tray host instead of failing: GNOME may start the
     // AppIndicator extension after us, or the user turns it on later.
     let handle = tray.assume_sni_available(true).spawn()?;
     let _ = HANDLE.set(handle.clone());
-    // A status set between reading STATUS and HANDLE.set would be lost.
-    let status = STATUS.lock().unwrap().clone();
-    handle.update(|tray| tray.status = status);
+    // SHOWN and the tray both start at Idle; catch up with a dictation that
+    // began before the tray.
+    refresh();
 
     let mut seen = state::generation();
+    let mut seen_download = download_snapshot();
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(Action::Quit) | Err(RecvTimeoutError::Disconnected) => break,
             Ok(action) => perform(action, &handle),
             Err(RecvTimeoutError::Timeout) => {}
         }
+        refresh();
+        // The menu reads the config and the shared model download, which
+        // change without telling the tray: a cancelled transfer can end
+        // after its notice, or a dictation starts the download.
         let generation = state::generation();
-        if generation != seen {
+        let download = download_snapshot();
+        if generation != seen || download != seen_download {
             seen = generation;
+            seen_download = download;
             handle.update(|_| {});
         }
     }
@@ -409,9 +460,25 @@ fn perform(action: Action, handle: &Handle<HlasTray>) {
     }
 }
 
+/// Whether a model download runs (anyone's, or our worker still winding down)
+/// and how far it is. Changes refresh the menu.
+fn download_snapshot() -> (bool, bool, u8) {
+    let model = engine::model::status();
+    (
+        model.active,
+        DOWNLOADING.load(Ordering::SeqCst),
+        model.percent,
+    )
+}
+
+/// Stops the shared model download, whoever started it: the tray's Download
+/// item or a dictation that needs the local model. Cancelling only the
+/// coordinator's wait would leave the transfer running.
 fn cancel_download() {
     if DOWNLOADING.load(Ordering::SeqCst) {
         DOWNLOAD_CANCEL.store(true, Ordering::SeqCst);
+    }
+    if DOWNLOADING.load(Ordering::SeqCst) || engine::model::status().active {
         engine::model::cancel();
     }
 }
@@ -472,6 +539,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn status_follows_the_coordinator_phase() {
+        let listening = TrayStatus::Recording { smart: true };
+        let downloading = TrayStatus::Busy("Downloading model 40%".into());
+        // A message or a download notice during a recording keeps "Stop".
+        assert_eq!(status_for(Phase::Recording, &listening), listening);
+        assert_eq!(
+            status_for(Phase::Recording, &downloading),
+            TrayStatus::Recording { smart: false }
+        );
+        // A download from the menu while idle does not block Start.
+        assert_eq!(status_for(Phase::Idle, &downloading), TrayStatus::Idle);
+        assert_eq!(status_for(Phase::Idle, &listening), TrayStatus::Idle);
+        assert_eq!(status_for(Phase::Processing, &downloading), downloading);
+        assert_eq!(
+            status_for(Phase::Processing, &listening),
+            TrayStatus::Busy("Transcribing".into())
+        );
+    }
+
+    #[test]
     fn rgba_becomes_argb_network_order() {
         let rgba = [0x10, 0x20, 0x30, 0xff, 0x01, 0x02, 0x03, 0x00];
         assert_eq!(
@@ -501,7 +588,8 @@ mod tests {
     }
 
     /// Shows the real tray for `HLAS_TRAY_DEMO_SECS` (default 20) seconds and
-    /// walks the icon through the dictation states. Reads the config, never
+    /// sends dictation pills. The coordinator does not run here, so the icon
+    /// stays idle and only the notifications change. Reads the config, never
     /// writes it unless a menu item is clicked.
     /// `cargo test --locked tray_demo -- --ignored --nocapture`
     #[test]

@@ -20,7 +20,7 @@ use crate::platform::ui::{self, Command};
 use crossbeam_channel::{Receiver, Sender};
 use once_cell::sync::OnceCell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -86,10 +86,32 @@ pub fn start(hotkey_vk: u32) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
+pub enum Phase {
     Idle,
     Recording,
     Processing,
+}
+
+/// Mirrors `Coordinator::phase` for readers on other threads.
+static PHASE: AtomicU8 = AtomicU8::new(Phase::Idle as u8);
+
+/// The dictation phase, read-only. The Linux tray derives Start/Stop and its
+/// icon from it, so a side notification never looks like the end of a
+/// dictation.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn phase() -> Phase {
+    match PHASE.load(Ordering::SeqCst) {
+        x if x == Phase::Recording as u8 => Phase::Recording,
+        x if x == Phase::Processing as u8 => Phase::Processing,
+        _ => Phase::Idle,
+    }
+}
+
+/// Every phase change goes through here, before the overlay hears of it.
+/// Takes the field, not `self`, so callers may hold a borrow of the session.
+fn set_phase(slot: &mut Phase, phase: Phase) {
+    *slot = phase;
+    PHASE.store(phase as u8, Ordering::SeqCst);
 }
 
 struct Session {
@@ -242,7 +264,7 @@ impl Coordinator {
                     mode,
                     !cfg.input_device.is_empty() && device == cfg.input_device
                 );
-                self.phase = Phase::Recording;
+                set_phase(&mut self.phase, Phase::Recording);
                 hotkey::set_active(true);
                 overlay::show(Pill::Recording {
                     smart: mode == OutputMode::Smart,
@@ -252,7 +274,7 @@ impl Coordinator {
                 log::error!("microphone start failed: {e}");
                 self.press.reset();
                 self.session = None;
-                self.phase = Phase::Idle;
+                set_phase(&mut self.phase, Phase::Idle);
                 overlay::show_for(
                     Pill::Message {
                         text: user_message(&e),
@@ -278,7 +300,7 @@ impl Coordinator {
             }
         };
         let Some(s) = &self.session else { return };
-        self.phase = Phase::Processing;
+        set_phase(&mut self.phase, Phase::Processing);
         overlay::show(Pill::Transcribing);
         spawn_worker(
             s.id,
@@ -299,7 +321,7 @@ impl Coordinator {
             self.mic.cancel();
         }
         self.press.reset();
-        self.phase = Phase::Idle;
+        set_phase(&mut self.phase, Phase::Idle);
         hotkey::set_active(false);
         log::info!("dictation cancelled (visible={visible})");
         if visible {
@@ -316,7 +338,7 @@ impl Coordinator {
         let cfg = state::config();
         let id = self.new_session(None, cfg.output_mode);
         let s = self.session.as_ref().expect("session");
-        self.phase = Phase::Processing;
+        set_phase(&mut self.phase, Phase::Processing);
         hotkey::set_active(true);
         overlay::show(Pill::Transcribing);
         let (cfg, mode, cancel) = (s.cfg.clone(), s.mode, s.cancel.clone());
@@ -339,7 +361,7 @@ impl Coordinator {
         let cfg = state::config();
         let id = self.new_session(None, OutputMode::Smart);
         let cancel = self.session.as_ref().expect("session").cancel.clone();
-        self.phase = Phase::Processing;
+        set_phase(&mut self.phase, Phase::Processing);
         hotkey::set_active(true);
         overlay::show(Pill::Formatting);
         std::thread::spawn(move || {
@@ -388,7 +410,7 @@ impl Coordinator {
 
     fn finish(&mut self, outcome: Outcome) {
         self.session = None;
-        self.phase = Phase::Idle;
+        set_phase(&mut self.phase, Phase::Idle);
         self.press.reset();
         hotkey::set_active(false);
         match outcome {
