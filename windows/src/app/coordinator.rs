@@ -302,12 +302,15 @@ impl Coordinator {
         let Some(s) = &self.session else { return };
         set_phase(&mut self.phase, Phase::Processing);
         overlay::show(Pill::Transcribing);
+        // Copy on Windows; on Linux it owns the paste session being prepared.
+        #[allow(clippy::clone_on_copy)]
+        let target = s.target.clone();
         spawn_worker(
             s.id,
             samples,
             s.cfg.clone(),
             s.mode,
-            s.target,
+            target,
             s.cancel.clone(),
             false,
         );
