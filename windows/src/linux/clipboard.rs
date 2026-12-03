@@ -14,9 +14,11 @@ pub(super) const TIMEOUT: Duration = Duration::from_secs(1);
 struct Owner {
     clipboard: Option<arboard::Clipboard>,
     generation: u64,
+    pending: Option<Snapshot>,
 }
 
 // Deliberately no Debug: neither the old clipboard nor the transcript is loggable.
+#[derive(Clone)]
 pub(super) struct Snapshot {
     previous: Option<String>,
     inserted: String,
@@ -24,6 +26,27 @@ pub(super) struct Snapshot {
 }
 
 impl Owner {
+    fn snapshot(&mut self, current: Option<String>, inserted: String) -> Snapshot {
+        // Back-to-back dictations inherit the user's original clipboard, not our text.
+        let previous = match &self.pending {
+            Some(pending)
+                if pending.generation == self.generation
+                    && current.as_deref() == Some(pending.inserted.as_str()) =>
+            {
+                pending.previous.clone()
+            }
+            _ => current,
+        };
+        self.generation = self.generation.wrapping_add(1);
+        let snapshot = Snapshot {
+            previous,
+            inserted,
+            generation: self.generation,
+        };
+        self.pending = Some(snapshot.clone());
+        snapshot
+    }
+
     fn clipboard(&mut self) -> Result<&mut arboard::Clipboard> {
         if self.clipboard.is_none() {
             self.clipboard =
@@ -85,6 +108,7 @@ pub fn set_text(text: &str) -> Result<()> {
             .set_text(text)
             .map_err(|_| anyhow!("Could not write to the clipboard"))?;
         owner.generation = owner.generation.wrapping_add(1);
+        owner.pending = None;
         Ok(())
     })
 }
@@ -104,12 +128,7 @@ pub(super) fn replace(text: &str, deadline: Instant) -> Result<Snapshot> {
         clipboard
             .set_text(inserted.clone())
             .map_err(|_| anyhow!("Could not write to the clipboard"))?;
-        owner.generation = owner.generation.wrapping_add(1);
-        Ok(Snapshot {
-            previous,
-            inserted,
-            generation: owner.generation,
-        })
+        Ok(owner.snapshot(previous, inserted))
     })
 }
 
@@ -119,12 +138,20 @@ fn should_restore(snapshot: &Snapshot, generation: u64, current: &str) -> bool {
 
 pub(super) fn restore(snapshot: Snapshot, deadline: Instant) -> Result<()> {
     request(deadline, move |owner| {
-        if snapshot.previous.is_none() || snapshot.generation != owner.generation {
+        if snapshot.previous.is_none() {
+            log::debug!("clipboard restore skipped: no previous text");
+            return Ok(());
+        }
+        if snapshot.generation != owner.generation {
+            log::debug!("clipboard restore skipped: newer clipboard operation");
             return Ok(());
         }
         let current = match owner.clipboard()?.get_text() {
             Ok(text) => text,
-            Err(arboard::Error::ContentNotAvailable) => return Ok(()),
+            Err(arboard::Error::ContentNotAvailable) => {
+                log::debug!("clipboard restore skipped: current clipboard has no text");
+                return Ok(());
+            }
             Err(_) => bail!("Could not check the clipboard before restoring it"),
         };
         if should_restore(&snapshot, owner.generation, &current) {
@@ -134,6 +161,9 @@ pub(super) fn restore(snapshot: Snapshot, deadline: Instant) -> Result<()> {
                 .set_text(snapshot.previous.expect("previous text checked"))
                 .map_err(|_| anyhow!("Could not restore the clipboard"))?;
             owner.generation = owner.generation.wrapping_add(1);
+            owner.pending = None;
+        } else {
+            log::debug!("clipboard restore skipped: clipboard contents changed");
         }
         Ok(())
     })
@@ -142,6 +172,30 @@ pub(super) fn restore(snapshot: Snapshot, deadline: Instant) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn successive_dictations_preserve_the_original_snapshot() {
+        for original in [Some("original".to_owned()), None] {
+            let mut owner = Owner::default();
+            let first = owner.snapshot(original.clone(), "first".into());
+            let second = owner.snapshot(Some("first".into()), "second".into());
+            assert_eq!(second.previous, original);
+            assert!(!should_restore(&first, owner.generation, "second"));
+            assert_eq!(
+                should_restore(&second, owner.generation, "second"),
+                original.is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn user_copy_between_dictations_replaces_the_original_snapshot() {
+        let mut owner = Owner::default();
+        owner.snapshot(Some("original".into()), "first".into());
+        let second = owner.snapshot(Some("user copy".into()), "second".into());
+        assert_eq!(second.previous.as_deref(), Some("user copy"));
+        assert!(should_restore(&second, owner.generation, "second"));
+    }
 
     #[test]
     fn restores_only_our_unchanged_text() {

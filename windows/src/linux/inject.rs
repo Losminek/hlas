@@ -82,18 +82,10 @@ enum SessionType {
 fn session_type(kind: Option<&str>, wayland: Option<&str>, display: Option<&str>) -> SessionType {
     if kind == Some("x11") {
         SessionType::X11
-    } else if kind == Some("wayland") {
+    } else if kind == Some("wayland") || wayland.is_some_and(|s| !s.is_empty()) {
         SessionType::Wayland
-    } else if kind == Some("tty") && display.is_some_and(|s| !s.is_empty()) {
+    } else if display.is_some_and(|s| !s.is_empty()) {
         SessionType::X11
-    } else if kind.is_none_or(str::is_empty) {
-        if wayland.is_some_and(|s| !s.is_empty()) {
-            SessionType::Wayland
-        } else if display.is_some_and(|s| !s.is_empty()) {
-            SessionType::X11
-        } else {
-            SessionType::Unsupported
-        }
     } else {
         SessionType::Unsupported
     }
@@ -215,13 +207,17 @@ fn paste_and_restore<S: Send + 'static>(
     paste: impl FnOnce() -> Result<(), Blocked>,
     restore: impl FnOnce(S, Instant) + Send + 'static,
 ) -> Result<(), Blocked> {
-    paste()?;
+    if let Err(reason) = paste() {
+        log::debug!("clipboard restore skipped: automatic paste failed");
+        return Err(reason);
+    }
     restore_later(deadline, move || restore(snapshot, deadline));
     Ok(())
 }
 
 fn restore_later(deadline: Instant, restore: impl FnOnce() + Send + 'static) {
     if deadline.saturating_duration_since(Instant::now()) <= RESTORE_DELAY {
+        log::debug!("clipboard restore skipped: insufficient time for restore delay");
         return;
     }
     if std::thread::Builder::new()
@@ -230,6 +226,8 @@ fn restore_later(deadline: Instant, restore: impl FnOnce() + Send + 'static) {
             std::thread::sleep(RESTORE_DELAY);
             if Instant::now() < deadline {
                 restore();
+            } else {
+                log::debug!("clipboard restore skipped: deadline expired during restore delay");
             }
         })
         .is_err()
@@ -288,8 +286,19 @@ mod tests {
         );
         assert_eq!(
             session_type(Some("tty"), Some("wayland-0"), Some(":0")),
-            SessionType::X11
+            SessionType::Wayland
         );
+        for kind in ["unspecified", "unknown", ""] {
+            assert_eq!(
+                session_type(Some(kind), Some("wayland-0"), None),
+                SessionType::Wayland
+            );
+            assert_eq!(session_type(Some(kind), None, Some(":0")), SessionType::X11);
+            assert_eq!(
+                session_type(Some(kind), None, None),
+                SessionType::Unsupported
+            );
+        }
         assert_eq!(
             session_type(Some("tty"), None, None),
             SessionType::Unsupported

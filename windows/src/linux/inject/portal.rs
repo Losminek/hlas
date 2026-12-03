@@ -36,14 +36,21 @@ pub(super) struct Preparation {
 struct GrantStore {
     path: Option<PathBuf>,
     used: bool,
+    confirmed: AtomicBool,
     invalidated: AtomicBool,
     writing: Mutex<()>,
 }
 
 impl GrantStore {
+    fn publish_ready(&self, ready: &Sender<PasteResult>) -> PasteResult {
+        // Start confirmed this grant. Publish that before waking the paste caller.
+        self.confirmed.store(true, Ordering::SeqCst);
+        ready.send(Ok(())).map_err(|_| Blocked::PortalUnavailable)
+    }
+
     fn save(&self, granted: Option<&str>) {
         let _writing = self.writing.lock().unwrap_or_else(|e| e.into_inner());
-        if self.invalidated.load(Ordering::SeqCst) {
+        if self.invalidated.load(Ordering::SeqCst) && !self.confirmed.load(Ordering::SeqCst) {
             return;
         }
         if let Some(path) = &self.path {
@@ -55,6 +62,7 @@ impl GrantStore {
 
     fn invalidate(self: &Arc<Self>, reason: Blocked) -> Option<tokio::task::JoinHandle<()>> {
         if !self.used
+            || self.confirmed.load(Ordering::SeqCst)
             || !matches!(reason, Blocked::TimedOut | Blocked::PortalDenied)
             || self.invalidated.swap(true, Ordering::SeqCst)
         {
@@ -65,6 +73,9 @@ impl GrantStore {
             runtime.spawn_blocking(move || {
                 // Serialize with an in-flight save so it cannot resurrect a bad grant.
                 let _writing = store.writing.lock().unwrap_or_else(|e| e.into_inner());
+                if store.confirmed.load(Ordering::SeqCst) {
+                    return;
+                }
                 if let Some(path) = &store.path {
                     if token::save(path, None).is_err() {
                         log::warn!("could not remove portal restore token");
@@ -117,6 +128,7 @@ impl Preparation {
         let grants = Arc::new(GrantStore {
             path,
             used: saved_grant.is_some(),
+            confirmed: AtomicBool::new(false),
             invalidated: AtomicBool::new(false),
             writing: Mutex::new(()),
         });
@@ -125,8 +137,16 @@ impl Preparation {
                 let grants = grants.clone();
                 let cancelled_flag = cancelled_flag.clone();
                 runtime.spawn(async move {
-                    let work = serve(&ready_tx, receiver, &grants, saved_grant, &cancelled_flag);
-                    if let Ok(Err(reason)) = race(work, cancelled).await {
+                    if let Err(reason) = serve(
+                        &ready_tx,
+                        receiver,
+                        &grants,
+                        saved_grant,
+                        &cancelled_flag,
+                        cancelled,
+                    )
+                    .await
+                    {
                         drop(grants.invalidate(reason));
                         let _ = ready_tx.try_send(Err(reason));
                     }
@@ -205,8 +225,9 @@ struct SessionGuard(Option<Session<RemoteDesktop>>);
 
 impl SessionGuard {
     async fn close(&mut self) {
-        if let Some(session) = self.0.take() {
+        if let Some(session) = self.0.as_ref() {
             close_session(session).await;
+            self.0.take();
         }
     }
 }
@@ -215,12 +236,12 @@ impl Drop for SessionGuard {
     fn drop(&mut self) {
         if let Some(session) = self.0.take() {
             // Cancellation drops the async work. Cleanup still runs on our live runtime.
-            tokio::spawn(close_session(session));
+            tokio::spawn(async move { close_session(&session).await });
         }
     }
 }
 
-async fn close_session(session: Session<RemoteDesktop>) {
+async fn close_session(session: &Session<RemoteDesktop>) {
     if !matches!(
         tokio::time::timeout(CLOSE_TIMEOUT, session.close()).await,
         Ok(Ok(()))
@@ -235,8 +256,9 @@ async fn serve(
     grants: &Arc<GrantStore>,
     saved_grant: Option<String>,
     cancelled: &Cancellation,
+    mut stop: oneshot::Receiver<()>,
 ) -> Result<(), Blocked> {
-    let (proxy, session) = tokio::time::timeout(NORMAL_TIMEOUT, async {
+    let setup = tokio::time::timeout(NORMAL_TIMEOUT, async {
         // A private connection also bounds the lifetime of sessions if Close fails.
         let connection = ashpd::zbus::Connection::session()
             .await
@@ -249,66 +271,89 @@ async fn serve(
             .await
             .map_err(portal_error)?;
         Ok::<_, Blocked>((proxy, session))
-    })
-    .await
-    .map_err(|_| Blocked::TimedOut)??;
+    });
+    let (proxy, session) = race(setup, &mut stop)
+        .await
+        .map_err(|()| Blocked::Cancelled)?
+        .map_err(|_| Blocked::TimedOut)??;
     let mut guard = SessionGuard(Some(session));
     let completed = {
+        let proxy = &proxy;
         let session = guard.0.as_ref().expect("open session");
-        let closed = session.receive_closed().await.map_err(portal_error)?;
-        let mut closed = pin!(closed);
-        let next_closed = poll_fn(|cx| closed.as_mut().poll_next(cx));
-        let work = async {
-            tokio::time::timeout(NORMAL_TIMEOUT, async {
-                proxy
-                    .select_devices(
-                        session,
-                        SelectDevicesOptions::default()
-                            .set_devices(ashpd::enumflags2::BitFlags::from(DeviceType::Keyboard))
-                            .set_persist_mode(PersistMode::ExplicitlyRevoked)
-                            .set_restore_token(saved_grant.as_deref()),
-                    )
-                    .await?
-                    .response()
-            })
-            .await
-            .map_err(|_| Blocked::TimedOut)?
-            .map_err(portal_error)?;
-            let response = tokio::time::timeout(
-                CONSENT_TIMEOUT,
-                proxy.start(session, None, Default::default()),
-            )
-            .await
-            .map_err(|_| Blocked::TimedOut)?
-            .map_err(portal_error)?
-            .response()
-            .map_err(portal_error)?;
-            if !response.devices().contains(DeviceType::Keyboard) {
-                return Err(Blocked::PortalDenied);
-            }
-            let granted = response.restore_token().map(str::to_owned);
-            let grants = grants.clone();
-            // Persistence is best effort and must never hold up a paste.
-            tokio::task::spawn_blocking(move || grants.save(granted.as_deref()));
-            ready.send(Ok(())).map_err(|_| Blocked::PortalUnavailable)?;
-            let paste = command.await.map_err(|_| Blocked::PortalUnavailable)?;
+        let prepare = async {
+            let closed = session.receive_closed().await.map_err(portal_error)?;
+            let mut closed = pin!(closed);
+            let next_closed = poll_fn(|cx| closed.as_mut().poll_next(cx));
+            let work = async {
+                tokio::time::timeout(NORMAL_TIMEOUT, async {
+                    proxy
+                        .select_devices(
+                            session,
+                            SelectDevicesOptions::default()
+                                .set_devices(ashpd::enumflags2::BitFlags::from(
+                                    DeviceType::Keyboard,
+                                ))
+                                .set_persist_mode(PersistMode::ExplicitlyRevoked)
+                                .set_restore_token(saved_grant.as_deref()),
+                        )
+                        .await?
+                        .response()
+                })
+                .await
+                .map_err(|_| Blocked::TimedOut)?
+                .map_err(portal_error)?;
+                let response = tokio::time::timeout(
+                    CONSENT_TIMEOUT,
+                    proxy.start(session, None, Default::default()),
+                )
+                .await
+                .map_err(|_| Blocked::TimedOut)?
+                .map_err(portal_error)?
+                .response()
+                .map_err(portal_error)?;
+                if !response.devices().contains(DeviceType::Keyboard) {
+                    return Err(Blocked::PortalDenied);
+                }
+                let granted = response.restore_token().map(str::to_owned);
+                grants.publish_ready(ready)?;
+                let store = grants.clone();
+                // Persistence is best effort and must never hold up a paste.
+                tokio::task::spawn_blocking(move || store.save(granted.as_deref()));
+                command.await.map_err(|_| Blocked::PortalUnavailable)
+            };
+            race(work, next_closed)
+                .await
+                .unwrap_or(Err(Blocked::PortalUnavailable))
+        };
+        paste_when_ready(prepare, stop, |deadline| async move {
             let result = tokio::time::timeout_at(
-                paste.deadline.into(),
-                send_keys(&proxy, session, paste.deadline, cancelled),
+                deadline.into(),
+                send_keys(proxy, session, deadline, cancelled),
             )
             .await
             .unwrap_or(Err(Blocked::TimedOut));
             if result.is_err() {
                 // Best effort key-up after a partial sequence, even if its deadline expired.
-                let _ = tokio::time::timeout(CLOSE_TIMEOUT, release_keys(&proxy, session)).await;
+                let _ = tokio::time::timeout(CLOSE_TIMEOUT, release_keys(proxy, session)).await;
             }
-            Ok((paste.reply, result))
-        };
-        race(work, next_closed)
-            .await
-            .unwrap_or(Err(Blocked::PortalUnavailable))
+            result
+        })
+        .await
     };
     reply_before_close(completed, guard.close()).await
+}
+
+async fn paste_when_ready<F: Future<Output = PasteResult>>(
+    prepare: impl Future<Output = Result<Paste, Blocked>>,
+    stop: impl Future,
+    paste: impl FnOnce(Instant) -> F,
+) -> Result<(Sender<PasteResult>, PasteResult), Blocked> {
+    let command = race(prepare, stop)
+        .await
+        .map_err(|()| Blocked::Cancelled)??;
+    // Once accepted, cancellation must not drop key-up or session cleanup futures.
+    let result = paste(command.deadline).await;
+    Ok((command.reply, result))
 }
 
 async fn reply_before_close(
@@ -342,13 +387,7 @@ async fn send_keys(
     deadline: Instant,
     cancelled: &Cancellation,
 ) -> Result<(), Blocked> {
-    for (code, down) in key_sequence(29, 47) {
-        if down {
-            cancelled.check()?;
-        }
-        if down && Instant::now() >= deadline {
-            return Err(Blocked::TimedOut);
-        }
+    send_sequence(deadline, cancelled, |code, down| async move {
         proxy
             .notify_keyboard_keycode(
                 session,
@@ -361,7 +400,22 @@ async fn send_keys(
                 Default::default(),
             )
             .await
-            .map_err(portal_error)?;
+            .map_err(portal_error)
+    })
+    .await
+}
+
+async fn send_sequence<F: Future<Output = PasteResult>>(
+    deadline: Instant,
+    cancelled: &Cancellation,
+    mut send: impl FnMut(u8, bool) -> F,
+) -> PasteResult {
+    cancelled.check()?;
+    for (code, down) in key_sequence(29, 47) {
+        if down && Instant::now() >= deadline {
+            return Err(Blocked::TimedOut);
+        }
+        send(code, down).await?;
     }
     Ok(())
 }
@@ -404,6 +458,7 @@ mod tests {
                 grants: Arc::new(GrantStore {
                     path: None,
                     used,
+                    confirmed: AtomicBool::new(false),
                     invalidated: AtomicBool::new(false),
                     writing: Mutex::new(()),
                 }),
@@ -472,23 +527,128 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
+        let (preparation, _ready, command, cancelled) =
+            preparation(Instant::now() + NORMAL_TIMEOUT, false);
         let (tx, rx) = bounded(1);
+        preparation
+            .command
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send(Paste {
+                deadline: Instant::now() + NORMAL_TIMEOUT,
+                reply: tx,
+            })
+            .unwrap();
+        let (finish_close, closed) = oneshot::channel();
+        let mut close_completed = false;
         runtime.block_on(async {
             let close = async {
                 assert_eq!(rx.try_recv().unwrap(), Ok(()));
-                std::future::pending::<()>().await;
+                // This is the same cancellation insert performs immediately after success.
+                preparation.cancel();
+                closed.await.unwrap();
+                close_completed = true;
             };
-            let (cancel, cancelled) = oneshot::channel::<()>();
-            drop(cancel);
-            // Poll the reply path once before interrupting the deliberately stalled close.
-            let mut work = pin!(reply_before_close(Ok((tx, Ok(()))), close));
+            let mut work = pin!(async {
+                let completed = paste_when_ready(
+                    async { command.await.map_err(|_| Blocked::PortalUnavailable) },
+                    cancelled,
+                    |_| async { Ok(()) },
+                )
+                .await;
+                reply_before_close(completed, close).await
+            });
             poll_fn(|cx| {
                 assert!(work.as_mut().poll(cx).is_pending());
                 Poll::Ready(())
             })
             .await;
-            assert!(race(work, cancelled).await.is_err());
+            finish_close.send(()).unwrap();
+            assert_eq!(work.await, Ok(()));
         });
+        assert!(close_completed);
+    }
+
+    #[test]
+    fn target_cancel_during_key_down_still_finishes_all_four_events() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (preparation, _ready, command, cancelled) =
+            preparation(Instant::now() + NORMAL_TIMEOUT, false);
+        let preparation = Arc::new(preparation);
+        let target = super::super::Target {
+            backend: super::super::Backend::Wayland(preparation.clone()),
+            cancellation: preparation.cancelled.clone(),
+        };
+        let (tx, rx) = bounded(1);
+        preparation
+            .command
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send(Paste {
+                deadline: Instant::now() + NORMAL_TIMEOUT,
+                reply: tx,
+            })
+            .unwrap();
+        let events = Mutex::new(Vec::new());
+        let completed = runtime.block_on(paste_when_ready(
+            async { command.await.map_err(|_| Blocked::PortalUnavailable) },
+            cancelled,
+            |deadline| {
+                send_sequence(deadline, &target.cancellation, |code, down| {
+                    events.lock().unwrap().push((code, down));
+                    if (code, down) == (29, true) {
+                        target.cancel();
+                    }
+                    async {
+                        tokio::task::yield_now().await;
+                        Ok(())
+                    }
+                })
+            },
+        ));
+        assert_eq!(
+            runtime.block_on(reply_before_close(completed, async {})),
+            Ok(())
+        );
+        assert_eq!(rx.try_recv().unwrap(), Ok(()));
+        assert_eq!(*events.lock().unwrap(), key_sequence(29, 47));
+    }
+
+    #[test]
+    fn paste_timeout_after_ready_preserves_the_fresh_grant() {
+        let dir =
+            std::env::temp_dir().join(format!("hlas-confirmed-grant-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("portal-token");
+        token::save(&path, Some("old grant")).unwrap();
+        let (mut preparation, ready, command, _cancelled) =
+            preparation(Instant::now() + NORMAL_TIMEOUT, true);
+        Arc::get_mut(&mut preparation.grants).unwrap().path = Some(path.clone());
+        preparation.grants.publish_ready(&ready).unwrap();
+        assert_eq!(preparation.wait(), Ok(()));
+        let preparation = Arc::new(preparation);
+        let worker_preparation = preparation.clone();
+        let worker = std::thread::spawn(move || worker_preparation.paste(Instant::now()));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let paste = runtime.block_on(command).unwrap();
+        assert_eq!(worker.join().unwrap(), Err(Blocked::TimedOut));
+        // Persistence may finish after the caller has already timed out.
+        preparation.grants.save(Some("fresh grant"));
+        for reason in [Blocked::TimedOut, Blocked::PortalDenied] {
+            assert!(preparation.grants.invalidate(reason).is_none());
+        }
+        assert!(!preparation.grants.invalidated.load(Ordering::SeqCst));
+        assert_eq!(token::read(&path).as_deref(), Some("fresh grant"));
+        drop(paste);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -558,6 +718,7 @@ mod tests {
         let store = GrantStore {
             path: Some(PathBuf::from("/dev/null/portal-token")),
             used: false,
+            confirmed: AtomicBool::new(false),
             invalidated: AtomicBool::new(false),
             writing: Mutex::new(()),
         };
