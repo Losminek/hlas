@@ -109,11 +109,13 @@ fn run_desktop(mut instance: Instance, toggle: bool, activated: bool) -> i32 {
 
     overlay::start();
     coordinator::start(config.hotkey_vk);
-    if let Err(e) = instance.serve(on_command) {
-        log::error!("{e:#}, --toggle will not reach this instance");
-    }
+    // Queue the launching --toggle before the socket serves anything, so a
+    // --cancel sent meanwhile lands after it instead of being dropped as idle.
     if toggle {
         coordinator::send(Event::Toggle);
+    }
+    if let Err(e) = instance.serve(on_command) {
+        log::error!("{e:#}, --toggle will not reach this instance");
     }
     if activated {
         log::info!("Hlas Cloud licence activated from link");
