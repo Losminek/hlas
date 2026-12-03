@@ -48,6 +48,14 @@ pub fn run(args: &[String]) -> i32 {
         println!("{executable} --download-model");
         #[cfg(target_os = "linux")]
         println!("{executable} --version\n{executable} --help");
+        #[cfg(target_os = "linux")]
+        println!(
+            "{executable}             start the desktop app, or show the running one\n\
+             {executable} --toggle    start or stop dictation, starting the app if needed\n\
+             {executable} --cancel    cancel recording or processing\n\
+             {executable} --set-key groq|openai|hlascloud    read a key from stdin into the keyring\n\
+             {executable} --clear-key groq|openai|hlascloud  remove a key from the keyring"
+        );
         return 0;
     }
     if args.iter().any(|a| a == "--download-model") {

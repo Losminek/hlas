@@ -4,23 +4,37 @@ use std::process::{Command, Output};
 
 fn hlas(args: &[&str]) -> Output {
     let data = std::env::temp_dir().join(format!("hlas-linux-cli-tests-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&data);
+    // Never start or talk to the real desktop instance: its socket lives in
+    // XDG_RUNTIME_DIR, so point that at the scratch directory too. Tests
+    // must not start the desktop app itself either (it would keep running).
     Command::new(env!("CARGO_BIN_EXE_hlas"))
         .args(args)
         .env("XDG_DATA_HOME", &data)
         .env("XDG_CONFIG_HOME", &data)
+        .env("XDG_RUNTIME_DIR", &data)
         .output()
         .expect("run the Linux CLI")
 }
 
 #[test]
-fn desktop_mode_explains_the_cli_and_exits_with_two() {
-    let output = hlas(&[]);
+fn cancel_without_a_running_instance_does_not_start_one() {
+    let output = hlas(&["--cancel"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("nothing to cancel"));
+}
+
+#[test]
+fn set_key_reads_stdin_and_refuses_an_empty_key() {
+    // stdin is /dev/null here, so nothing reaches the keyring.
+    let output = hlas(&["--set-key", "groq"]);
     assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr).trim(),
-        "desktop mode is not implemented on Linux yet, see --help"
-    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no key on stdin"));
+
+    let output = hlas(&["--set-key", "soniox"]);
+    assert_eq!(output.status.code(), Some(2));
+    let output = hlas(&["--clear-key"]);
+    assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]
@@ -47,6 +61,10 @@ fn help_lists_the_headless_commands() {
         "--download-model",
         "--version",
         "--help",
+        "--toggle",
+        "--cancel",
+        "--set-key",
+        "--clear-key",
     ] {
         assert!(help.contains(flag), "missing {flag}: {help}");
     }

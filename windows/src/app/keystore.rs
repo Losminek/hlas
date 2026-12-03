@@ -42,9 +42,15 @@ pub fn has_key(account: &str) -> bool {
 }
 
 pub fn clear_key(account: &str) {
-    if let Ok(e) = entry(account) {
-        // Deleting a missing credential is not an error we care about.
-        let _ = e.delete_credential();
+    let _ = delete_key(account);
+}
+
+/// Deletes a key. Deleting a missing key is not an error; an unreachable
+/// store is (`hlas --clear-key` reports it).
+pub fn delete_key(account: &str) -> Result<()> {
+    match entry(account)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(e.into()),
     }
 }
 

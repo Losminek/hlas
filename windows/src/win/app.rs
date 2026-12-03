@@ -45,28 +45,6 @@ fn qa_hooks() {
     }
 }
 
-fn init_logging() {
-    use simplelog::{ConfigBuilder, LevelFilter, WriteLogger};
-    let Ok(dir) = Config::dir() else { return };
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("debug.log");
-    // Keep the log small: rotate once it passes 1 MB.
-    if std::fs::metadata(&path)
-        .map(|m| m.len() > 1_000_000)
-        .unwrap_or(false)
-    {
-        let _ = std::fs::rename(&path, dir.join("debug.old.log"));
-    }
-    if let Ok(file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        let config = ConfigBuilder::new().set_time_format_rfc3339().build();
-        let _ = WriteLogger::init(LevelFilter::Info, config, file);
-    }
-}
-
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().collect();
     if cli::wants_cli(&args) {
@@ -96,7 +74,7 @@ pub fn main() -> i32 {
         }
         return 0;
     };
-    init_logging();
+    crate::app::logging::init();
     log::info!("Hlas for Windows {} starting", env!("CARGO_PKG_VERSION"));
     super::power::disable_throttling();
 
