@@ -1,22 +1,67 @@
 //! Paste through RemoteDesktop on Wayland or XTest on X11. On X11 the paste
 //! only goes to the window focused when recording started; Wayland cannot
 //! identify the target window. Terminals needing Ctrl+Shift+V are unsupported.
+//! Portal evdev Ctrl+V assumes V is at its QWERTY position (Dvorak sends Ctrl+K).
+//! Clipboard images are not restored. Modifiers held by the user are not released.
 
 mod portal;
 mod token;
 mod x11;
 
 use super::clipboard;
-use std::sync::Arc;
+use crossbeam_channel::{bounded, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const NORMAL_TIMEOUT: Duration = Duration::from_secs(5);
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(60);
-const RESTORE_DELAY: Duration = Duration::from_millis(400);
+const RESTORE_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub struct Target {
     backend: Backend,
+    cancellation: Arc<Cancellation>,
+}
+
+/// Disconnecting the channel wakes every clone, including a waiting paste worker.
+#[derive(Debug)]
+struct Cancellation {
+    sender: Mutex<Option<Sender<()>>>,
+    signal: Receiver<()>,
+}
+
+impl Cancellation {
+    fn new() -> Self {
+        let (sender, signal) = bounded(0);
+        Self {
+            sender: Mutex::new(Some(sender)),
+            signal,
+        }
+    }
+
+    fn cancel(&self) {
+        self.sender.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
+    fn check(&self) -> Result<(), Blocked> {
+        match self.signal.try_recv() {
+            Err(crossbeam_channel::TryRecvError::Empty) => Ok(()),
+            _ => Err(Blocked::Cancelled),
+        }
+    }
+
+    fn wait(
+        &self,
+        result: &Receiver<Result<(), Blocked>>,
+        deadline: Instant,
+        disconnected: Blocked,
+    ) -> Result<(), Blocked> {
+        crossbeam_channel::select_biased! {
+            recv(result) -> result => result.unwrap_or(Err(disconnected)),
+            recv(self.signal) -> _ => Err(Blocked::Cancelled),
+            default(deadline.saturating_duration_since(Instant::now())) => Err(Blocked::TimedOut),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -35,12 +80,20 @@ enum SessionType {
 }
 
 fn session_type(kind: Option<&str>, wayland: Option<&str>, display: Option<&str>) -> SessionType {
-    if kind == Some("wayland") || wayland.is_some_and(|s| !s.is_empty()) {
-        SessionType::Wayland
-    } else if kind == Some("x11")
-        || (kind.is_none_or(str::is_empty) && display.is_some_and(|s| !s.is_empty()))
-    {
+    if kind == Some("x11") {
         SessionType::X11
+    } else if kind == Some("wayland") {
+        SessionType::Wayland
+    } else if kind == Some("tty") && display.is_some_and(|s| !s.is_empty()) {
+        SessionType::X11
+    } else if kind.is_none_or(str::is_empty) {
+        if wayland.is_some_and(|s| !s.is_empty()) {
+            SessionType::Wayland
+        } else if display.is_some_and(|s| !s.is_empty()) {
+            SessionType::X11
+        } else {
+            SessionType::Unsupported
+        }
     } else {
         SessionType::Unsupported
     }
@@ -48,16 +101,29 @@ fn session_type(kind: Option<&str>, wayland: Option<&str>, display: Option<&str>
 
 impl Target {
     pub fn capture() -> Option<Self> {
+        let cancellation = Arc::new(Cancellation::new());
         let backend = match session_type(
             std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
             std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
             std::env::var("DISPLAY").ok().as_deref(),
         ) {
-            SessionType::Wayland => Backend::Wayland(Arc::new(portal::Preparation::start())),
+            SessionType::Wayland => {
+                Backend::Wayland(Arc::new(portal::Preparation::start(cancellation.clone())))
+            }
             SessionType::X11 => Backend::X11(x11::active_window()),
             SessionType::Unsupported => Backend::Unsupported,
         };
-        Some(Self { backend })
+        Some(Self {
+            backend,
+            cancellation,
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.cancellation.cancel();
+        if let Backend::Wayland(preparation) = &self.backend {
+            preparation.cancel();
+        }
     }
 }
 
@@ -70,6 +136,7 @@ pub enum Blocked {
     TimedOut,
     X11Unavailable,
     WindowChanged,
+    Cancelled,
 }
 
 impl Blocked {
@@ -82,6 +149,7 @@ impl Blocked {
             Self::TimedOut => "Automatic pasting timed out. Your text is ready to copy.",
             Self::X11Unavailable => "X11 keyboard injection is unavailable. Your text is ready to copy.",
             Self::WindowChanged => "You switched windows. Your text is ready to copy.",
+            Self::Cancelled => "Dictation cancelled.",
         }
     }
 }
@@ -92,46 +160,82 @@ pub fn insert(text: &str, target: Option<&Target>) -> Result<(), Blocked> {
         Some(Backend::Wayland(preparation)) => Some(preparation),
         _ => None,
     };
-    let budget = preparation.map_or(NORMAL_TIMEOUT, |p| p.budget());
-    let deadline = Instant::now() + budget;
+    let deadline = preparation.map_or(Instant::now() + NORMAL_TIMEOUT, |p| {
+        // Consent runs during recording. Reserve clipboard and paste time after
+        // its remaining budget, including an Allow at the end of the dialog.
+        p.deadline().max(Instant::now()) + clipboard::TIMEOUT + NORMAL_TIMEOUT
+    });
     let result = (|| {
+        let cancellation = &target.ok_or(Blocked::Unsupported)?.cancellation;
+        cancellation.check()?;
         let ready = match backend {
-            Some(Backend::Wayland(p)) => p.wait(deadline - clipboard::TIMEOUT),
+            Some(Backend::Wayland(p)) => p.wait(),
             Some(Backend::X11(_)) => Ok(()),
             _ => Err(Blocked::Unsupported),
         };
+        cancellation.check()?;
         let snapshot = clipboard::replace(text, deadline.min(Instant::now() + clipboard::TIMEOUT))
             .map_err(|_| Blocked::Clipboard)?;
         // Even a refused/unavailable portal leaves the result ready for manual paste.
         ready?;
+        cancellation.check()?;
         let paste_deadline = deadline.min(Instant::now() + NORMAL_TIMEOUT);
-        match backend {
-            Some(Backend::Wayland(p)) => p.paste(paste_deadline)?,
-            Some(Backend::X11(started_in)) => {
-                // Like the Windows target check: never paste into a window the
-                // user switched to while Hlas was transcribing. Wayland gives
-                // apps no way to tell, so this guard is X11 only.
-                if !same_window(*started_in, x11::active_window()) {
-                    return Err(Blocked::WindowChanged);
-                }
-                x11::paste(paste_deadline)?
-            }
-            _ => return Err(Blocked::Unsupported),
-        }
-        if paste_deadline.saturating_duration_since(Instant::now()) < RESTORE_DELAY {
-            return Err(Blocked::TimedOut);
-        }
-        std::thread::sleep(RESTORE_DELAY);
-        clipboard::restore(
+        paste_and_restore(
             snapshot,
-            paste_deadline.min(Instant::now() + clipboard::TIMEOUT),
+            paste_deadline,
+            || match backend {
+                Some(Backend::Wayland(p)) => p.paste(paste_deadline),
+                Some(Backend::X11(started_in)) => {
+                    // Like the Windows target check: never paste into a window the
+                    // user switched to while Hlas was transcribing. Wayland gives
+                    // apps no way to tell, so this guard is X11 only.
+                    if !same_window(*started_in, x11::active_window()) {
+                        return Err(Blocked::WindowChanged);
+                    }
+                    x11::paste(paste_deadline, cancellation.clone())
+                }
+                _ => Err(Blocked::Unsupported),
+            },
+            |snapshot, deadline| {
+                if clipboard::restore(snapshot, deadline).is_err() {
+                    log::warn!("clipboard restore failed or timed out");
+                }
+            },
         )
-        .map_err(|_| Blocked::Clipboard)
     })();
     if let Some(preparation) = preparation {
         preparation.cancel();
     }
     result
+}
+
+fn paste_and_restore<S: Send + 'static>(
+    snapshot: S,
+    deadline: Instant,
+    paste: impl FnOnce() -> Result<(), Blocked>,
+    restore: impl FnOnce(S, Instant) + Send + 'static,
+) -> Result<(), Blocked> {
+    paste()?;
+    restore_later(deadline, move || restore(snapshot, deadline));
+    Ok(())
+}
+
+fn restore_later(deadline: Instant, restore: impl FnOnce() + Send + 'static) {
+    if deadline.saturating_duration_since(Instant::now()) <= RESTORE_DELAY {
+        return;
+    }
+    if std::thread::Builder::new()
+        .name("hlas-clipboard-restore".into())
+        .spawn(move || {
+            std::thread::sleep(RESTORE_DELAY);
+            if Instant::now() < deadline {
+                restore();
+            }
+        })
+        .is_err()
+    {
+        log::warn!("could not start clipboard restore worker");
+    }
 }
 
 pub fn shift_held() -> bool {
@@ -156,14 +260,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_wayland_before_xwayland() {
+    fn explicit_session_type_overrides_stale_displays() {
         assert_eq!(
             session_type(Some("wayland"), None, Some(":0")),
             SessionType::Wayland
         );
         assert_eq!(
             session_type(Some("x11"), Some("wayland-0"), Some(":0")),
-            SessionType::Wayland
+            SessionType::X11
         );
         assert_eq!(
             session_type(None, Some("wayland-0"), None),
@@ -180,6 +284,14 @@ mod tests {
         assert_eq!(session_type(None, None, Some(":0")), SessionType::X11);
         assert_eq!(
             session_type(Some("tty"), None, Some(":0")),
+            SessionType::X11
+        );
+        assert_eq!(
+            session_type(Some("tty"), Some("wayland-0"), Some(":0")),
+            SessionType::X11
+        );
+        assert_eq!(
+            session_type(Some("tty"), None, None),
             SessionType::Unsupported
         );
         assert_eq!(
@@ -202,5 +314,73 @@ mod tests {
             key_sequence(29, 47),
             [(29, true), (47, true), (47, false), (29, false)]
         );
+    }
+
+    #[test]
+    fn successful_paste_stays_successful_when_restore_has_no_time_left() {
+        for remaining in [Duration::ZERO, RESTORE_DELAY / 2] {
+            assert_eq!(
+                paste_and_restore(
+                    (),
+                    Instant::now() + remaining,
+                    || Ok(()),
+                    |(), _| { panic!("restore without enough time must be skipped") }
+                ),
+                Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn clipboard_restore_waits_a_second_without_delaying_success() {
+        let (tx, rx) = bounded(1);
+        let start = Instant::now();
+        assert_eq!(
+            paste_and_restore(
+                "snapshot",
+                start + NORMAL_TIMEOUT,
+                || Ok(()),
+                move |saved, _| tx.send((saved, Instant::now())).unwrap(),
+            ),
+            Ok(())
+        );
+        assert!(start.elapsed() < RESTORE_DELAY);
+        let (saved, restored) = rx.recv_timeout(NORMAL_TIMEOUT).unwrap();
+        assert_eq!(saved, "snapshot");
+        assert!(restored.duration_since(start) >= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn failed_paste_does_not_restore() {
+        assert_eq!(
+            paste_and_restore(
+                (),
+                Instant::now() + NORMAL_TIMEOUT,
+                || Err(Blocked::TimedOut),
+                |(), _| { panic!("failed paste must leave the text available") }
+            ),
+            Err(Blocked::TimedOut)
+        );
+    }
+
+    #[test]
+    fn cancellation_wakes_waiters_and_is_shared_by_target_clones() {
+        let target = Target {
+            backend: Backend::X11(Some(7)),
+            cancellation: Arc::new(Cancellation::new()),
+        };
+        let worker_target = target.clone();
+        let (_tx, rx) = bounded(1);
+        let worker = std::thread::spawn(move || {
+            worker_target.cancellation.wait(
+                &rx,
+                Instant::now() + CONSENT_TIMEOUT,
+                Blocked::X11Unavailable,
+            )
+        });
+        target.cancel();
+        assert_eq!(worker.join().unwrap(), Err(Blocked::Cancelled));
+        // A cancelled insert must return before accessing any clipboard or X11 API.
+        assert_eq!(insert("unused", Some(&target)), Err(Blocked::Cancelled));
     }
 }

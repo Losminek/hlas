@@ -232,6 +232,10 @@ impl Coordinator {
     fn new_session(&mut self, target: Option<Target>, mode: OutputMode) -> u64 {
         if let Some(old) = self.session.take() {
             old.cancel.store(true, Ordering::SeqCst);
+            #[cfg(target_os = "linux")]
+            if let Some(target) = &old.target {
+                target.cancel();
+            }
         }
         let id = self.next_id;
         self.next_id += 1;
@@ -319,6 +323,10 @@ impl Coordinator {
     fn cancel(&mut self, visible: bool) {
         if let Some(s) = self.session.take() {
             s.cancel.store(true, Ordering::SeqCst);
+            #[cfg(target_os = "linux")]
+            if let Some(target) = &s.target {
+                target.cancel();
+            }
         }
         if self.phase == Phase::Recording {
             self.mic.cancel();
@@ -578,6 +586,8 @@ fn process(
         };
     }
     match inject::insert(&text_out, target) {
+        #[cfg(target_os = "linux")]
+        Err(inject::Blocked::Cancelled) => Outcome::Cancelled,
         Ok(()) => {
             log::info!("paste posted");
             Outcome::Delivered

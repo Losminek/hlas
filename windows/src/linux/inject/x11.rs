@@ -1,13 +1,13 @@
-use super::{key_sequence, Blocked};
+use super::{key_sequence, Blocked, Cancellation};
 use crossbeam_channel::{bounded, Sender};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use x11rb::connection::Connection;
 use x11rb::protocol::{xproto, xtest};
 
 const CONTROL_L: u32 = 0xffe3;
 const V: u32 = 0x76;
-type Job = (Instant, Sender<Result<(), Blocked>>);
+type Job = (Instant, Arc<Cancellation>, Sender<Result<(), Blocked>>);
 static WORKER: OnceLock<Result<Sender<Job>, ()>> = OnceLock::new();
 
 fn keycode(min: u8, per_keycode: u8, mapping: &[u32], keysym: u32) -> Option<u8> {
@@ -20,7 +20,8 @@ fn keycode(min: u8, per_keycode: u8, mapping: &[u32], keysym: u32) -> Option<u8>
         .and_then(|offset| u8::try_from(usize::from(min) + offset).ok())
 }
 
-pub(super) fn paste(deadline: Instant) -> Result<(), Blocked> {
+pub(super) fn paste(deadline: Instant, cancelled: Arc<Cancellation>) -> Result<(), Blocked> {
+    cancelled.check()?;
     let (tx, rx) = bounded(1);
     let worker = WORKER
         .get_or_init(|| {
@@ -28,12 +29,16 @@ pub(super) fn paste(deadline: Instant) -> Result<(), Blocked> {
             std::thread::Builder::new()
                 .name("hlas-x11-paste".into())
                 .spawn(move || {
-                    for (deadline, reply) in rx {
-                        let result = if Instant::now() >= deadline {
-                            Err(Blocked::TimedOut)
-                        } else {
-                            send(deadline).map_err(|_| Blocked::X11Unavailable)
-                        };
+                    for (deadline, cancelled, reply) in rx {
+                        let result = cancelled.check().and_then(|()| {
+                            if Instant::now() >= deadline {
+                                Err(Blocked::TimedOut)
+                            } else {
+                                send(deadline, &cancelled).map_err(|_| {
+                                    cancelled.check().err().unwrap_or(Blocked::X11Unavailable)
+                                })
+                            }
+                        });
                         let _ = reply.send(result);
                     }
                 })
@@ -42,10 +47,14 @@ pub(super) fn paste(deadline: Instant) -> Result<(), Blocked> {
         })
         .as_ref()
         .map_err(|_| Blocked::X11Unavailable)?;
-    worker
-        .send_deadline((deadline, tx), deadline)
-        .map_err(|_| Blocked::TimedOut)?;
-    rx.recv_deadline(deadline).map_err(|_| Blocked::TimedOut)?
+    crossbeam_channel::select_biased! {
+        recv(cancelled.signal) -> _ => return Err(Blocked::Cancelled),
+        send(worker, (deadline, cancelled.clone(), tx)) -> result => {
+            result.map_err(|_| Blocked::X11Unavailable)?;
+        },
+        default(deadline.saturating_duration_since(Instant::now())) => return Err(Blocked::TimedOut),
+    }
+    cancelled.wait(&rx, deadline, Blocked::X11Unavailable)
 }
 
 /// The window that has the user's focus: `_NET_ACTIVE_WINDOW` from the window
@@ -85,7 +94,7 @@ pub(super) fn active_window() -> Option<u32> {
     (focus > 1).then_some(focus)
 }
 
-fn send(deadline: Instant) -> anyhow::Result<()> {
+fn send(deadline: Instant, cancelled: &Cancellation) -> anyhow::Result<()> {
     let (connection, screen) = x11rb::connect(None)?;
     xtest::get_version(&connection, 2, 2)?.reply()?;
     let setup = connection.setup();
@@ -109,6 +118,9 @@ fn send(deadline: Instant) -> anyhow::Result<()> {
     let result = (|| {
         let mut sent = Vec::with_capacity(4);
         for (code, down) in key_sequence(ctrl, v) {
+            if down && cancelled.check().is_err() {
+                anyhow::bail!("X11 paste cancelled");
+            }
             // Never send a late paste after the coordinator has shown a fallback.
             if down && Instant::now() >= deadline {
                 anyhow::bail!("X11 paste timed out");
@@ -158,6 +170,13 @@ fn send(deadline: Instant) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_paste_never_connects_to_x11() {
+        let cancelled = Arc::new(Cancellation::new());
+        cancelled.cancel();
+        assert_eq!(paste(Instant::now(), cancelled), Err(Blocked::Cancelled));
+    }
 
     #[test]
     fn keycodes_come_from_server_mapping_including_other_groups() {
