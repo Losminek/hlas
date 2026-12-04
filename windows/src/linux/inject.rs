@@ -64,6 +64,25 @@ impl Cancellation {
     }
 }
 
+/// Waits for a paste already handed to its worker. The worker checks for a
+/// cancel itself before the first key goes out and reports it then, so a
+/// paste that did happen is never reported as cancelled. A worker that stopped
+/// on the cancel without replying counts as cancelled. Bounded by deadline.
+fn wait_accepted(
+    result: &Receiver<Result<(), Blocked>>,
+    deadline: Instant,
+    cancelled: &Cancellation,
+    disconnected: Blocked,
+) -> Result<(), Blocked> {
+    match result.recv_deadline(deadline) {
+        Ok(result) => result,
+        Err(crossbeam_channel::RecvTimeoutError::Timeout) => Err(Blocked::TimedOut),
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+            cancelled.check().and(Err(disconnected))
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Backend {
     Wayland(Arc<portal::Preparation>),
@@ -306,6 +325,38 @@ mod tests {
         assert_eq!(
             session_type(None, Some(""), Some("")),
             SessionType::Unsupported
+        );
+    }
+
+    #[test]
+    fn a_handed_off_paste_reports_its_own_result_even_after_cancel() {
+        let soon = || Instant::now() + Duration::from_secs(1);
+        let cancelled = Cancellation::new();
+        cancelled.cancel();
+        let (reply, result) = crossbeam_channel::bounded(1);
+        reply.send(Ok(())).unwrap();
+        assert_eq!(
+            wait_accepted(&result, soon(), &cancelled, Blocked::X11Unavailable),
+            Ok(())
+        );
+        // The worker stopped on the cancel before any key and dropped the reply.
+        drop(reply);
+        assert_eq!(
+            wait_accepted(&result, soon(), &cancelled, Blocked::X11Unavailable),
+            Err(Blocked::Cancelled)
+        );
+
+        let running = Cancellation::new();
+        let (reply, result) = crossbeam_channel::bounded::<Result<(), Blocked>>(1);
+        let late = Instant::now() + Duration::from_millis(20);
+        assert_eq!(
+            wait_accepted(&result, late, &running, Blocked::X11Unavailable),
+            Err(Blocked::TimedOut)
+        );
+        drop(reply);
+        assert_eq!(
+            wait_accepted(&result, soon(), &running, Blocked::X11Unavailable),
+            Err(Blocked::X11Unavailable)
         );
     }
 

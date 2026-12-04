@@ -182,19 +182,22 @@ impl Preparation {
 
     pub(super) fn paste(&self, deadline: Instant) -> Result<(), Blocked> {
         self.cancelled.check()?;
-        let command = self
-            .command
-            .lock()
-            .map_err(|_| Blocked::PortalUnavailable)?
-            .take()
-            .ok_or(Blocked::PortalUnavailable)?;
+        // A session task that ended on a cancel is a cancel, not a missing portal.
+        let unavailable = || self.cancelled.check().and(Err(Blocked::PortalUnavailable));
+        let command = match self.command.lock().ok().and_then(|mut c| c.take()) {
+            Some(command) => command,
+            None => return unavailable(),
+        };
         let (reply, result) = bounded(1);
-        command
-            .send(Paste { deadline, reply })
-            .map_err(|_| Blocked::PortalUnavailable)?;
-        let result = self
-            .cancelled
-            .wait(&result, deadline, Blocked::PortalUnavailable);
+        if command.send(Paste { deadline, reply }).is_err() {
+            return unavailable();
+        }
+        let result = super::wait_accepted(
+            &result,
+            deadline,
+            &self.cancelled,
+            Blocked::PortalUnavailable,
+        );
         if let Err(reason) = result {
             drop(self.grants.invalidate(reason));
         }
@@ -667,16 +670,36 @@ mod tests {
             .unwrap();
         let paste = runtime.block_on(&mut command).unwrap();
         target.cancel();
-        assert_eq!(worker.join().unwrap(), Err(Blocked::Cancelled));
         assert_eq!(
             cancelled.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
         );
+        // The session task saw the cancel before the first key and dropped the paste.
+        drop(paste);
+        assert_eq!(worker.join().unwrap(), Err(Blocked::Cancelled));
         if let super::super::Backend::Wayland(preparation) = &target.backend {
             assert_eq!(preparation.wait(), Err(Blocked::Cancelled));
         }
-        // Keep the reply alive to prove cancellation, rather than disconnection, woke insert.
-        drop(paste);
+    }
+
+    #[test]
+    fn a_paste_already_sent_is_not_reported_as_cancelled() {
+        let deadline = Instant::now() + CONSENT_TIMEOUT;
+        let (preparation, _tx, mut command, _cancelled) = preparation(deadline, false);
+        let preparation = Arc::new(preparation);
+        let target = super::super::Target {
+            backend: super::super::Backend::Wayland(preparation.clone()),
+            cancellation: preparation.cancelled.clone(),
+        };
+        let worker = std::thread::spawn(move || preparation.paste(deadline));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let paste = runtime.block_on(&mut command).unwrap();
+        // Cancel lands while the keys are going out; the session task finishes them.
+        target.cancel();
+        paste.reply.send(Ok(())).unwrap();
+        assert_eq!(worker.join().unwrap(), Ok(()));
     }
 
     #[test]

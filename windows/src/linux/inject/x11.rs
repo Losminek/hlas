@@ -54,7 +54,7 @@ pub(super) fn paste(deadline: Instant, cancelled: Arc<Cancellation>) -> Result<(
         },
         default(deadline.saturating_duration_since(Instant::now())) => return Err(Blocked::TimedOut),
     }
-    cancelled.wait(&rx, deadline, Blocked::X11Unavailable)
+    super::wait_accepted(&rx, deadline, &cancelled, Blocked::X11Unavailable)
 }
 
 /// The window that has the user's focus: `_NET_ACTIVE_WINDOW` from the window
