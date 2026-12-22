@@ -296,12 +296,8 @@ pub fn validate_smart(text: &str, original: &str) -> Result<String, SmartTextErr
         .replace('\u{2013}', "-"))
 }
 
-/// Match macOS. A changed fact must go to review before any automatic paste.
-///
-/// Every number, address and e-mail of the original must survive, and the
-/// count of negations must not change. Smart text may add digits, because it
-/// writes spoken numbers as digits and numbers spoken lists, but it may never
-/// add a web address or an e-mail that was not dictated.
+/// Original numbers and addresses must survive in order, and negation counts must match.
+/// Smart text may add numbers (including list markers), but never invent addresses.
 pub fn needs_review(original: &str, edited: &str) -> bool {
     use std::sync::LazyLock;
     static GROUPS: LazyLock<regex::Regex> =
@@ -311,25 +307,36 @@ pub fn needs_review(original: &str, edited: &str) -> bool {
     static PERCENT: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"(\d)[ \u{a0}\u{202f}]+%").unwrap());
     static MARKER: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"(?m)^[ \t]*\d+[.)][ \t]+").unwrap());
+        LazyLock::new(|| regex::Regex::new(r"(?m)^[ \t]*(\d+)[.)][ \t]+").unwrap());
     static FACT: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"https?://[^\s]+|[\w.+-]+@[\w.-]+\w|[-+]?\d+(?:[.,:/]\d+)*%?").unwrap()
     });
-    let facts = |text: &str, strip_markers: bool| -> Vec<String> {
+    // "10 000" and "10000" are the same amount, "10 %" and "10%", and
+    // the Czech date "1. 12. 2026" and "1.12.2026".
+    // Two separate numbers ("2 30") are never joined.
+    let normalized = |text: &str| -> String {
         let mut text = text.to_lowercase();
-        // "10 000" and "10000" are the same amount, "10 %" and "10%", and
-        // the Czech date "1. 12. 2026" and "1.12.2026".
-        // Two separate numbers ("2 30") are never joined.
         for (rule, with) in [(&*GROUPS, "$1$2"), (&*DATE, "$1$2"), (&*PERCENT, "$1%")] {
             while rule.is_match(&text) {
                 text = rule.replace_all(&text, with).into_owned();
             }
         }
-        // A date at the start of a line is not a numbered list.
-        if strip_markers {
-            text = MARKER.replace_all(&text, "").into_owned();
-        }
-        FACT.find_iter(&text)
+        text
+    };
+    let markers = |text: &str| -> Vec<String> {
+        MARKER
+            .captures_iter(text)
+            .map(|c| c[1].to_string())
+            .collect()
+    };
+    let original_text = normalized(original);
+    let mut edited_text = normalized(edited);
+    // A list number that Smart text added must not stand in for a lost number.
+    if markers(&original_text) != markers(&edited_text) {
+        edited_text = MARKER.replace_all(&edited_text, "").into_owned();
+    }
+    let facts = |text: &str| -> Vec<String> {
+        FACT.find_iter(text)
             .map(|m| {
                 let fact = m
                     .as_str()
@@ -343,18 +350,17 @@ pub fn needs_review(original: &str, edited: &str) -> bool {
             })
             .collect()
     };
-    let before = facts(original, false);
-    let mut after = facts(edited, true);
-    for fact in &before {
-        match after.iter().position(|f| f == fact) {
-            Some(i) => {
-                after.swap_remove(i);
-            }
-            None => return true,
+    let before = facts(&original_text);
+    let mut remaining = before.iter();
+    let mut expected = remaining.next();
+    for fact in facts(&edited_text) {
+        if expected == Some(&fact) {
+            expected = remaining.next();
+        } else if fact.contains("://") || fact.contains('@') {
+            return true;
         }
     }
-    after.iter().any(|f| f.contains("://") || f.contains('@'))
-        || negations(original) != negations(edited)
+    expected.is_some() || negations(original) != negations(edited)
 }
 
 /// Czech negates with a "ne" prefix on the verb ("nepůjdu"), so a word list
@@ -431,6 +437,118 @@ fn smart_text_reviews_a_lost_czech_negation_or_an_invented_address() {
     assert!(needs_review(
         "napiš Petrovi",
         "Napiš Petrovi na petr@example.com."
+    ));
+}
+
+#[test]
+fn smart_text_reviews_reordered_facts() {
+    for (original, edited) in [
+        (
+            "Petrovi 100 Kč a Janovi 200 Kč",
+            "Petrovi 200 Kč a Janovi 100 Kč",
+        ),
+        ("od 9:00 do 17:00", "od 17:00 do 9:00"),
+        ("z účtu 111 na 222", "z účtu 222 na 111"),
+        (
+            "a@example.com, kopie b@example.com",
+            "b@example.com, kopie a@example.com",
+        ),
+    ] {
+        assert!(needs_review(original, edited), "{original} -> {edited}");
+    }
+}
+
+#[test]
+fn smart_text_allows_extra_numbers_in_an_ordered_sequence() {
+    assert!(!needs_review(
+        "Petrovi 100 Kč a Janovi 200 Kč",
+        "Petrovi 100 Kč a Janovi 200 Kč. Celkem 300 Kč."
+    ));
+    assert!(!needs_review(
+        "z účtu 111 na 222",
+        "Dne 5. května z účtu 111 přes 333 na 222."
+    ));
+    assert!(!needs_review(
+        "a@example.com, kopie b@example.com",
+        "Komu: a@example.com; kopie: b@example.com."
+    ));
+}
+
+#[test]
+fn smart_text_still_counts_duplicate_facts_and_extra_addresses() {
+    assert!(!needs_review("100 a 100", "100, 200 a 100"));
+    assert!(needs_review("100 a 100", "100"));
+    assert!(needs_review("100 a 200 a 100", "100 a 100 a 200"));
+    assert!(needs_review(
+        "a@example.com",
+        "a@example.com, kopie a@example.com"
+    ));
+    assert!(needs_review(
+        "https://hlas.dev",
+        "https://example.com a https://hlas.dev"
+    ));
+}
+
+#[test]
+fn smart_text_preserves_original_line_numbers() {
+    for text in [
+        "5. května pošli návrh.",
+        "Ahoj.\n15. ledna mám dovolenou.",
+        "1. Pošli návrh.",
+        "1) Pošli návrh.\n2) Zavolej Petrovi.",
+    ] {
+        assert!(!needs_review(text, text), "{text}");
+    }
+    assert!(needs_review(
+        "5. května pošli návrh.",
+        "Května pošli návrh."
+    ));
+    assert!(needs_review(
+        "Ahoj.\n15. ledna mám dovolenou.",
+        "Ahoj.\n16. ledna mám dovolenou."
+    ));
+    assert!(needs_review("1. Pošli návrh.", "Pošli návrh."));
+    assert!(needs_review("1) Pošli návrh.", "2) Pošli návrh."));
+}
+
+#[test]
+fn smart_text_added_list_number_does_not_hide_a_lost_number() {
+    assert!(needs_review(
+        "pošli 1 nabídku a zavolej Petrovi",
+        "1. Pošli nabídku.\n2. Zavolej Petrovi."
+    ));
+    for (original, edited) in [
+        (
+            "2. května pošli nabídku a 2 faktury",
+            "2. května:\n1. Pošli nabídku\n2. Pošli faktury",
+        ),
+        (
+            "2. května pošli 1 nabídku",
+            "Úkoly na 2. května:\n1. Pošli nabídku",
+        ),
+        (
+            "1. Zavolej Petrovi a pošli 1 nabídku",
+            "1. Zavolej Petrovi\n1. Pošli nabídku",
+        ),
+        ("1. 12. 2026 přijde 1 technik", "1.12.2026:\n1. Technik"),
+    ] {
+        assert!(needs_review(original, edited), "{original} -> {edited}");
+    }
+}
+
+#[test]
+fn smart_text_allows_added_list_numbers() {
+    assert!(!needs_review(
+        "první pošli návrh druhý zavolej Petrovi",
+        "1. Pošli návrh.\n2. Zavolej Petrovi."
+    ));
+    assert!(!needs_review(
+        "pošli návrh a zavolej Petrovi",
+        "1) Pošli návrh.\n2) Zavolej Petrovi."
+    ));
+    assert!(!needs_review(
+        "Petrovi 100 Kč a Janovi 200 Kč",
+        "1. Petrovi 100 Kč\n2. Janovi 200 Kč"
     ));
 }
 
