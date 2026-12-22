@@ -19,6 +19,26 @@ static NEGATIVE: LazyLock<Regex> = LazyLock::new(|| {
 ).unwrap()
 });
 
+/// Abbreviations that usually continue the sentence. "p" is matched in
+/// lowercase only, and "tis" often ends a sentence, so it needs a clear hint.
+fn continues_after_abbreviation(token: &str, rest: &str) -> bool {
+    let Some(next) = rest.chars().next() else {
+        return false;
+    };
+    let is = |word: &str| token.chars().flat_map(char::to_lowercase).eq(word.chars());
+    if is("tis") {
+        return next.is_lowercase()
+            || next.is_ascii_digit()
+            || ["Kč", "CZK", "EUR", "USD"]
+                .iter()
+                .any(|c| rest.starts_with(c));
+    }
+    token == "p"
+        || ["např", "ing", "mgr", "bc", "dr", "prof", "tj", "tzn", "tzv"]
+            .into_iter()
+            .any(is)
+}
+
 pub fn markdown(transcript: &str) -> String {
     let mut highlights = Vec::new();
     let mut decisions = Vec::new();
@@ -33,13 +53,24 @@ pub fn markdown(transcript: &str) -> String {
         if ch != '\n' && transcript[end..].starts_with(|c: char| !c.is_whitespace()) {
             continue;
         }
-        if ch == '.'
-            && transcript[..i].ends_with(|c: char| c.is_ascii_digit())
-            && transcript[end..]
-                .trim_start()
-                .starts_with(|c: char| c.is_ascii_digit())
-        {
-            continue;
+        if ch == '.' {
+            let before = &transcript[..i];
+            let next = transcript[end..].trim_start().chars().next();
+            let token = before
+                .rsplit(|c: char| !c.is_alphanumeric())
+                .next()
+                .unwrap_or_default();
+            if before.ends_with(|c: char| c.is_ascii_digit())
+                && (next.is_some_and(|c| c.is_ascii_digit())
+                    || (token.len() <= 2
+                        && token.bytes().all(|c| c.is_ascii_digit())
+                        && next.is_some_and(char::is_lowercase)))
+            {
+                continue;
+            }
+            if continues_after_abbreviation(token, transcript[end..].trim_start()) {
+                continue;
+            }
         }
         let line = transcript[start..end].trim();
         start = end;
@@ -108,6 +139,101 @@ mod tests {
             markdown("We did not agree. Not approved. Musíme něco koupit? Zrušeno, pošlu jindy.");
         assert!(!text.contains("## Tasks"));
         assert!(!text.contains("## Decisions"));
+    }
+    #[test]
+    fn keeps_czech_ordinals_and_abbreviations_in_sentences() {
+        for (input, heading, marker) in [
+            ("Pošlu to do 15. prosince.", "Tasks", "- [ ] "),
+            (
+                "Připravím nabídku do 20. ledna pro pana Nováka.",
+                "Tasks",
+                "- [ ] ",
+            ),
+            ("Dohodli jsme se na pátku 18. prosince.", "Decisions", "- "),
+            (
+                "Rozhodli jsme se spustit provoz 1. února.",
+                "Decisions",
+                "- ",
+            ),
+            (
+                "Zajistím materiál, např. kabely a patch panel.",
+                "Tasks",
+                "- [ ] ",
+            ),
+            ("Ověřím cenu u p. Nováka.", "Tasks", "- [ ] "),
+            ("Schválili jsme 50 tis. Kč na školení.", "Decisions", "- "),
+            ("Pošlu návrh Ing. Novákovi.", "Tasks", "- [ ] "),
+            ("Zajistím NAPŘ. kabely.", "Tasks", "- [ ] "),
+        ] {
+            let expected = format!(
+                "# Meeting Notes\n\nLocal excerpts. Review decisions and suggested tasks before sharing.\n\n## {heading}\n\n{marker}{input}\n\n## Transcript\n\n{input}"
+            );
+            assert_eq!(markdown(input), expected, "{input}");
+        }
+    }
+    #[test]
+    fn splits_real_sentence_boundaries() {
+        for (input, highlight, task) in [
+            (
+                "Rozpočet je 15. Pošlu nabídku.",
+                "Rozpočet je 15.",
+                "Pošlu nabídku.",
+            ),
+            (
+                "Koupíme switch. pošlu objednávku.",
+                "Koupíme switch.",
+                "pošlu objednávku.",
+            ),
+            (
+                "Zavřeli jsme shop. Pošlu report.",
+                "Zavřeli jsme shop.",
+                "Pošlu report.",
+            ),
+            (
+                "Koupíme kabely atd. Pošlu objednávku.",
+                "Koupíme kabely atd.",
+                "Pošlu objednávku.",
+            ),
+            (
+                "Schválená částka je 50 tis. Pošlu objednávku.",
+                "Schválená částka je 50 tis.",
+                "Pošlu objednávku.",
+            ),
+            (
+                "Máme hotový doc. Pošlu ho klientovi.",
+                "Máme hotový doc.",
+                "Pošlu ho klientovi.",
+            ),
+            (
+                "Faktura je na 1500. pošlu ji zítra.",
+                "Faktura je na 1500.",
+                "pošlu ji zítra.",
+            ),
+            (
+                "Zbývá varianta P. Pošlu ji zítra.",
+                "Zbývá varianta P.",
+                "Pošlu ji zítra.",
+            ),
+            (
+                "Použijeme IPv6. pošlu report.",
+                "Použijeme IPv6.",
+                "pošlu report.",
+            ),
+        ] {
+            let expected = format!(
+                "# Meeting Notes\n\nLocal excerpts. Review decisions and suggested tasks before sharing.\n\n## Highlights\n\n- {highlight}\n\n## Tasks\n\n- [ ] {task}\n\n## Transcript\n\n{input}"
+            );
+            assert_eq!(markdown(input), expected, "{input}");
+        }
+    }
+    #[test]
+    fn keeps_abbreviation_at_end_of_transcript() {
+        for input in ["Pošlu návrh Ing.", "Pošlu návrh Ing.   "] {
+            let expected = format!(
+                "# Meeting Notes\n\nLocal excerpts. Review decisions and suggested tasks before sharing.\n\n## Tasks\n\n- [ ] Pošlu návrh Ing.\n\n## Transcript\n\n{input}"
+            );
+            assert_eq!(markdown(input), expected, "{input}");
+        }
     }
     #[test]
     fn bounded_summary_keeps_last_line() {
