@@ -251,6 +251,8 @@ fn run() -> Result<()> {
 fn record(rx: &Receiver<Message>, recorder: &mut Recorder, devices: &mut Devices) -> Result<bool> {
     let mut last = Instant::now();
     let mut checked = last;
+    // When the last block that was mixed in had arrived.
+    let mut heard = last;
     loop {
         let message = rx.recv_timeout(Duration::from_millis(100));
         let now = Instant::now();
@@ -259,7 +261,10 @@ fn record(rx: &Receiver<Message>, recorder: &mut Recorder, devices: &mut Devices
         }
         last = now;
         match message {
-            Ok(Message::Block(block)) => recorder.add(block)?,
+            Ok(Message::Block(block)) => {
+                heard = block.at;
+                recorder.add(block)?;
+            }
             Ok(Message::Pause) => {
                 let paused = recorder.clock.toggle(now);
                 set_phase(if paused {
@@ -273,7 +278,9 @@ fn record(rx: &Receiver<Message>, recorder: &mut Recorder, devices: &mut Devices
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(false),
         }
-        recorder.write_due(now)?;
+        // After a slow disk write, blocks still wait here. Writing up to now
+        // before they are mixed in would put silence in their place.
+        recorder.write_due(if rx.is_empty() { now } else { heard })?;
         if now - checked >= CHECK {
             checked = now;
             recorder.sync()?;
@@ -647,6 +654,39 @@ mod tests {
         drop(Recorder::new(File::create(&empty).unwrap(), 1, Instant::now()).unwrap());
         assert!(repair(&empty).unwrap().is_none());
         assert!(empty.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_slow_disk_write_loses_no_sound() {
+        let dir = temp("slow");
+        let part = free_name(&dir, "Meeting");
+        let (tx, rx) = crossbeam_channel::unbounded();
+        // The writer was stuck for five seconds while blocks kept coming.
+        let start = Instant::now() - Duration::from_secs(5);
+        for i in 1..=50 {
+            let at = start + Duration::from_millis(100 * i);
+            tx.send(Message::Block(block(Track::Microphone, 0.2, at)))
+                .unwrap();
+        }
+        tx.send(Message::Stop).unwrap();
+        let mut devices = Devices {
+            wanted: String::new(),
+            fake: true,
+            computer: None,
+            computer_failed: false,
+            microphone: None,
+            warned: false,
+            tx,
+        };
+        let mut r = Recorder::new(File::create(&part).unwrap(), 1, start).unwrap();
+        assert!(!record(&rx, &mut r, &mut devices).unwrap());
+        // The backlog goes to the disk on the way, not only at the end.
+        assert!(r.written > 3 * SAMPLE_RATE, "{} written", r.written);
+        r.finish(start + Duration::from_secs(5)).unwrap();
+        let pcm = decoded(&complete(&part).unwrap());
+        let loud = pcm.iter().filter(|v| v.abs() > 0.1).count();
+        assert!(loud > 4 * SAMPLE_RATE + SAMPLE_RATE / 2, "{loud} samples");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
