@@ -29,6 +29,8 @@ static HOLDER: Lazy<Mutex<Holder>> = Lazy::new(|| {
     })
 });
 
+/// Whisper decodes sound in windows of 30 s.
+const WINDOW: usize = 30 * crate::core::audio::SAMPLE_RATE;
 const GPU_BUILD: bool = cfg!(feature = "vulkan");
 
 unsafe extern "C" fn abort_requested(user_data: *mut std::ffi::c_void) -> bool {
@@ -289,7 +291,7 @@ fn infer(
     let mut state = ctx.create_state()?;
     let language = if language.is_none() && preferred.len() > 1 {
         let n = threads() as usize;
-        state.pcm_to_mel(&samples[..samples.len().min(30 * 16000)], n)?;
+        state.pcm_to_mel(&samples[..samples.len().min(WINDOW)], n)?;
         let (_, scores) = state.lang_detect(0, n)?;
         if cancel.load(Ordering::Relaxed) {
             return Err(LocalError::Cancelled.into());
@@ -321,7 +323,9 @@ fn infer(
         params.set_audio_ctx(n);
     }
     params.set_translate(false);
-    params.set_no_timestamps(true);
+    // Without timestamps whisper.cpp moves on by a whole 30 s window, also when
+    // the decoder stopped early, and the rest of that window is lost.
+    params.set_no_timestamps(samples.len() <= WINDOW);
     params.set_print_progress(false);
     params.set_print_special(false);
     params.set_print_realtime(false);
